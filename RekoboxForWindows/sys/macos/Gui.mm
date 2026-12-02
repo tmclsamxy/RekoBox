@@ -62,11 +62,16 @@ namespace NekoGui_mac {
             // Regular：普通应用，Dock 与 Cmd+Tab 都回来。
             //
             // 注意 setActivationPolicy 在窗口已经可见时调用会让窗口暂时失焦，
-            // 所以只在真的需要切换时才调（Qt 的 isVisible 判断在调用方做）。
+            // 所以先比对当前 policy，已经是目标状态就直接返回（幂等）。
+            // 现在"显示窗口 / 点红叉 / 点菜单栏图标"都会调到这里，重复切换会让
+            // 菜单栏和窗口焦点来回闪，必须挡掉。
             const auto policy = visible ? NSApplicationActivationPolicyRegular
                                         : NSApplicationActivationPolicyAccessory;
+            if ([app activationPolicy] == policy) return;
             if (![app setActivationPolicy:policy]) {
                 qDebug() << "[mac] setActivationPolicy" << (visible ? "Regular" : "Accessory") << "failed";
+            } else {
+                qDebug() << "[mac] activation policy ->" << (visible ? "Regular" : "Accessory");
             }
         }
     }

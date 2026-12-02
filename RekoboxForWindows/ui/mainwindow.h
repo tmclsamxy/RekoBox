@@ -204,10 +204,14 @@ private:
 
     void closeEvent(QCloseEvent *event) override;
 
+    // “收起窗口，只留托盘/菜单栏图标”。红叉、点菜单栏图标收起窗口都走这里，
+    // mac 上还会把 Dock 图标一起收掉（Accessory）。
+    void hideToTray();
+
 #ifdef Q_OS_MACOS
-    // 托盘模式启动时隐藏了 Dock 图标（Accessory）。任何方式把窗口显示出来
-    // （菜单栏"显示窗口"、热键、二次启动唤起）都要把它切回 Regular，
-    // 否则窗口会浮在很低的层级、Cmd+Tab 也找不到。
+    // 收起窗口（点红叉 / -tray 启动）时是 Accessory，没有 Dock 图标。
+    // 任何方式把窗口显示出来（菜单栏"显示窗口"、热键、二次启动唤起）都要把它
+    // 切回 Regular，否则窗口会浮在很低的层级、Cmd+Tab 也找不到。
     void showEvent(QShowEvent *event) override;
 #endif
 

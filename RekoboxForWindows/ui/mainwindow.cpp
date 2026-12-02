@@ -49,12 +49,46 @@
 #include <QScreen>
 #include <QDesktopServices>
 #include <QInputDialog>
+#include <QEvent>
 #include <QThread>
 #include <QTimer>
 #include <QToolButton>
 #include <QMessageBox>
 #include <QDir>
 #include <QFileInfo>
+
+#ifdef Q_OS_MACOS
+namespace {
+    // macOS 上"退出"有三个入口：菜单/快捷键、Dock 图标右键、系统注销或重启。
+    // 后两者最终都会落到 AppKit 的 -[NSApplication terminate:]，Qt 再把它转成
+    // QEvent::Quit 发给 qApp。而 Qt 对 Quit 事件的默认处理是"没人接受就不退"
+    // （applicationShouldTerminate 返回 NSTerminateCancel），本程序又没有原生
+    // Quit 菜单项，于是表现为"按 ⌘Q 完全没反应"。
+    //
+    // 这里接住 Quit 事件：先 e->ignore() 让 AppKit 取消"立即终止"，
+    // 再走本程序自己的退出链（还原系统代理 → 停内核 → QCoreApplication::quit）。
+    // 如果放任系统直接终止进程，Exit() 链不会跑，系统代理会留在 127.0.0.1 上，
+    // 下次开机就是整机断网（靠 main.cpp 里的 RecoverSystemProxyIfNeeded 兜底才救得回来）。
+    class QuitEventFilter : public QObject {
+    public:
+        explicit QuitEventFilter(std::function<void()> handler) : handler(std::move(handler)) {}
+
+        bool eventFilter(QObject *watched, QEvent *event) override {
+            if (event->type() != QEvent::Quit) return QObject::eventFilter(watched, event);
+            // 已经在退出了（退出链末尾会调 QCoreApplication::quit()），
+            // 这时再拦一次会变成递归入口，直接放行。
+            if (QCoreApplication::closingDown()) return false;
+            qInfo() << "[mac] QEvent::Quit intercepted, running graceful shutdown";
+            event->ignore(); // 让 AppKit 取消 terminate，由我们自己的退出链收尾
+            if (handler) handler();
+            return true;
+        }
+
+    private:
+        std::function<void()> handler;
+    };
+} // namespace
+#endif
 
 void UI_InitMainWindow() {
     mainwindow = new MainWindow;
@@ -262,12 +296,44 @@ MainWindow::MainWindow(QWidget *parent) : QMainWindow(parent), ui(new Ui::MainWi
     connect(tray, &QSystemTrayIcon::activated, this, [=](QSystemTrayIcon::ActivationReason reason) {
         if (reason == QSystemTrayIcon::Trigger) {
             if (this->isVisible()) {
-                hide();
+                hideToTray();
             } else {
                 ActivateWindow(this);
             }
         }
     });
+
+#ifdef Q_OS_MACOS
+    // ⌘Q 一律归“退出”所有。
+    // ui 文件里 menu_qr（二维码与链接）绑的是 Ctrl+Q —— Qt 在 mac 上把 Ctrl 映射成
+    // Command，等于让二维码把 ⌘Q 抢走了，跟系统约定直接冲突。这里解绑：
+    // Windows/Linux 继续用 Ctrl+Q 开二维码，mac 上 ⌘Q 只退出。
+    ui->menu_qr->setShortcut(QKeySequence());
+
+    // ⌘Q 退出。
+    //
+    // mac 上的快捷键是"菜单驱动"的：只有 NSMenu 里带 ⌘Q 的 Quit 项才会响应，
+    // 而本程序的 QMenuBar 被 setVisible(false) 藏起来了（见上面 top bar 那段），
+    // NSApp 主菜单里根本没有 Quit 项 —— 所以按 ⌘Q 什么都收不到，
+    // 既没有原生菜单项接手，也没有任何 Qt 动作被触发。这就是"按了没反应"的根因。
+    //
+    // 不恢复菜单栏（那会把 Windows 形态的菜单条亮出来，改变界面），
+    // 改用一个应用级快捷键顶上：只要 App 在前台，任何窗口/对话框有焦点都能触发，
+    // 而且走的是和菜单"退出"完全同一条退出链（还原系统代理 → 停内核 → quit），
+    // 不会像直接 terminate 那样把系统代理留在 127.0.0.1 上导致整机断网。
+    auto shortcut_quit = new QShortcut(QKeySequence::Quit, this);
+    shortcut_quit->setContext(Qt::ApplicationShortcut);
+    connect(shortcut_quit, &QShortcut::activated, this, [this] {
+        qInfo() << "[mac] Cmd+Q pressed, quitting";
+        on_menu_exit_triggered();
+    });
+
+    // 兜底：Dock 图标右键"退出"、系统注销/重启 走的是 AppKit 的 -terminate:，
+    // 不经过上面的 QShortcut。两个入口都收敛到同一条退出链。
+    auto quit_filter = new QuitEventFilter([this] { on_menu_exit_triggered(); });
+    quit_filter->setParent(this);
+    qApp->installEventFilter(quit_filter);
+#endif
 
     // Misc menu
     connect(ui->menu_open_config_folder, &QAction::triggered, this, [=] { QDesktopServices::openUrl(QUrl::fromLocalFile(QDir::currentPath())); });
@@ -628,30 +694,40 @@ MainWindow::MainWindow(QWidget *parent) : QMainWindow(parent), ui(new Ui::MainWi
     QTimer::singleShot(8000, this, [this] { NekoGui_update::CheckForUpdates(this, false); });
 }
 
-void MainWindow::closeEvent(QCloseEvent *event) {
-    if (tray->isVisible()) {
-        hide();          // 隐藏窗口
+void MainWindow::hideToTray() {
+    hide(); // 隐藏窗口
 #ifdef Q_OS_MACOS
-        // 托盘模式下窗口收起来就恢复"纯菜单栏"，Dock 图标跟着消失——
-        // 与 Windows 上 -tray 的"关掉窗口只剩托盘"一致。
-        if (NekoGui::dataStore->flag_tray) {
-            NekoGui_mac::SetDockIconVisible(false);
-        }
+    // 窗口一收起来就只剩菜单栏图标：Dock 图标和 Cmd+Tab 项一并收掉。
+    // 红叉和“点菜单栏图标收起窗口”走同一条路径，形态保持一致。
+    //
+    // 这里**刻意不看 flag_tray**：用户亲手点了红叉，就等于说“别占着 Dock”，
+    // 跟这次是正常启动还是 -tray 启动无关。原来的写法只有 -tray 启动才会收，
+    // 正常启动点红叉的结果是“窗口没了、Dock 图标还在”，点 Dock 图标也没有窗口
+    // 可拉起来（只剩一个点不动的空壳），比直接退出还让人迷惑。
+    NekoGui_mac::SetDockIconVisible(false);
 #endif
+}
+
+void MainWindow::closeEvent(QCloseEvent *event) {
+    // 托盘/菜单栏图标还在时，红叉只表示“收起窗口”：不退出，程序继续在后台代理。
+    if (tray != nullptr && tray->isVisible()) {
+        hideToTray();
         event->ignore(); // 忽略事件
+        return;
     }
+    QMainWindow::closeEvent(event);
 }
 
 #ifdef Q_OS_MACOS
 void MainWindow::showEvent(QShowEvent *event) {
     QMainWindow::showEvent(event);
 
-    // 托盘模式启动时是 Accessory（无 Dock 图标）。窗口一露头就要切回 Regular：
-    // Accessory 应用的窗口不参与正常的窗口层次，用户会觉得"窗口跑到别的 App 后面去了"。
-    // 系统对"已经是 Regular"再设一次是幂等的，所以这里不必自己记状态。
-    if (NekoGui::dataStore->flag_tray) {
-        NekoGui_mac::SetDockIconVisible(true);
-    }
+    // 任何把窗口显示出来的路径（菜单栏"显示窗口"、全局热键、二次启动唤起）
+    // 都要把 Dock 图标切回 Regular：Accessory 应用的窗口不参与正常的窗口层次，
+    // 用户会觉得"窗口跑到别的 App 后面去了"，Cmd+Tab 里也找不到。
+    // 不判断 flag_tray —— 点过红叉之后它同样是 Accessory。
+    // SetDockIconVisible 内部幂等（已经是目标 policy 就直接返回），不必外面记状态。
+    NekoGui_mac::SetDockIconVisible(true);
 }
 #endif
 

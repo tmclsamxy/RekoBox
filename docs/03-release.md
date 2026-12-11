@@ -144,3 +144,53 @@ CI 路径（推荐后续使用）：`.github/workflows/release.yml` → workflow
 | fdroid / play 变体 | 未构建 |
 | 与 Android 版 NekoBox 数据互通 | 不支持（包名不同） |
 | x86 APK | 仅模拟器用，可不上传 Release |
+
+---
+
+## 8. v1.0.7 构建（2026-12-11 · C 盘单盘环境）
+
+v1.0.0 那台机器（`D:` 盘 + 已装 SDK）不再可用，本节记录**从零在一台只有 C 盘的机器上**重跑成功的配置，
+下次直接照抄。全部装在用户目录，**无需管理员**。
+
+### 8.1 环境落位
+
+| 件 | 版本 | 位置 |
+|---|---|---|
+| JDK | Temurin 17.0.21.1 | `C:/Users/Mrcheng/tools/jdk17` |
+| Android SDK | cmdline-tools 11076708 | `C:/Users/Mrcheng/tools/android-sdk` |
+| ├ platform | android-35 | 同上 |
+| ├ build-tools | **35.0.0**（仓库声明值，不是 35.0.1） | 同上 |
+| └ NDK | 28.2.13676358 | `.../android-sdk/ndk/28.2.13676358` |
+| Go | **1.25.4**（见 8.2） | `C:/Users/Mrcheng/tools/go`（1.27.4 本体 + 自下载 1.25.4 工具链） |
+| gomobile | `MatsuriDayo/gomobile@master2` | `tools/gopath/bin/gomobile-matsuri.exe` + `gobind-matsuri.exe` |
+| GOPATH / GOCACHE | — | `tools/gopath` / `tools/gocache` |
+
+内核源码按 `libs/get_source_env.sh` 锁定：`sing-box @ 0b7a2fc`、`libneko @ 1c47a3a`，
+分别放在**仓库根**的 `sing-box/`、`libneko/`（`libcore/go.mod` 的 `../../` 相对路径）。
+
+### 8.2 三个新坑
+
+| # | 现象 | 根因 | 修法 |
+|---|---|---|---|
+| 7 | `go install` 报 `removed GODEBUG "gotypesalias" set to old value "0"` | gomobile 的 `go.mod` 里有 `godebug gotypesalias=0`，Go 1.27 已移除该设置 | `export GOTOOLCHAIN=go1.25.4`（go 自动下载该工具链），**别用 1.27** |
+| 8 | `gomobile bind` 报 `...\.lock: Access is denied.` / `gocache\xx-...-a: Access is denied.` | 首次 bind 内部 `go mod tidy` 并发建锁，撞上瞬时占用 | 先在 `libcore/` 串行跑一次 `go mod tidy` 预热缓存，再 bind（第二次直接过） |
+| 9 | 装完 SDK 仍报找不到 NDK | `sdkmanager` 装的 `buildToolsVersion` 必须与 `Helpers.kt` 的 `35.0.0` 一致；仓库不认 35.0.1 | `sdkmanager "build-tools;35.0.0"`，别改 `Helpers.kt` |
+
+### 8.3 一键命令
+
+```bash
+source <workspace>/.buildenv.sh          # JDK/SDK/NDK/GOPATH/GOBIND/TMP 全在里面
+cd RekoboxForAndroid
+cat > local.properties <<'LP'            # 已 gitignore
+sdk.dir=C:/Users/Mrcheng/tools/android-sdk
+ndk.dir=C:/Users/Mrcheng/tools/android-sdk/ndk/28.2.13676358
+KEYSTORE_PASS=rekobox2026
+ALIAS_NAME=rekobox
+ALIAS_PASS=rekobox2026
+LP
+bash tools/build-release.sh oss          # = libcore.aar + hev .so + assembleOssRelease
+```
+
+实测耗时：libcore bind 3.5 min（缓存热后）/ hev-tun 6 min（4 ABI 全编）/ Gradle 8.3 min（首次含下载）。
+产物 `app/build/outputs/apk/oss/release/RekoBox-1.0.7-<abi>.apk`，4 个 ABI 共约 60 MB，
+签名指纹 `cae8a18c…f96b8e`（与 v1.0.0 同一把密钥，可覆盖升级）。

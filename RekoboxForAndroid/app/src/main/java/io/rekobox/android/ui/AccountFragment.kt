@@ -52,7 +52,9 @@ class AccountFragment : ToolbarFragment(R.layout.layout_account) {
 
         btnLogin.setOnClickListener { onLogin() }
         btnSync.setOnClickListener {
-            SyncEngine.syncNow("manual")
+            // 手动拉取一律强制全量：用户点这个按钮就是要"现在真的去拿一次"，
+            // 带上本地缓存的版本号会被服务端 unchanged 短路，点了等于没点。
+            SyncEngine.syncNow("manual", true)
             Toast.makeText(requireContext(), R.string.account_syncing, Toast.LENGTH_SHORT).show()
             refresh()
         }

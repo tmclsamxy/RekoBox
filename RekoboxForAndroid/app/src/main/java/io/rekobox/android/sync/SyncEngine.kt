@@ -51,8 +51,20 @@ object SyncEngine {
     private var retryDelayMs = 5_000L
     private var inited = false
 
+    /** 排队中的拉取：正在拉的时候又有人点了「立即拉取」 */
+    private val pendingLock = Any()
+    private var pendingPull = false
+    private var pendingForce = false
+
+    /**
+     * 上次「因本地缺节点而强制重拉」的时间，用作 30s 节流。
+     * 没有它，一条解析不了的节点会让 unchanged → 强制重拉 → unchanged 无限循环。
+     */
+    private var lastRepairAt = 0L
+
     private const val DEFAULT_GROUP = "云端节点"
     private const val MIN_PULL_INTERVAL_MS = 60_000L
+    private const val REPAIR_THROTTLE_MS = 30_000L
 
     /** 一次拉取的结果 */
     data class Stats(
@@ -66,17 +78,25 @@ object SyncEngine {
 
     fun loggedIn(): Boolean = SyncStore.loggedIn()
 
-    fun statusText(): String = when {
-        !loggedIn() -> "未登录（仅本地使用）"
-        state == State.PULLING -> "正在拉取节点…"
-        state == State.OFFLINE ->
-            "离线，稍后重试${if (SyncStore.lastError.isNotEmpty()) "：${SyncStore.lastError}" else ""}"
+    fun statusText(): String {
+        if (!loggedIn()) return "未登录（仅本地使用）"
+        return when (state) {
+            State.PULLING -> "正在拉取节点…"
+            State.OFFLINE ->
+                "离线，稍后重试${if (SyncStore.lastError.isNotEmpty()) "：${SyncStore.lastError}" else ""}"
 
-        state == State.ERROR -> "拉取失败：${SyncStore.lastError}"
-        SyncStore.lastSyncAt > 0 ->
-            "上次拉取：${formatTime(SyncStore.lastSyncAt)} · ${SyncStore.lastCount} 个节点（只读）"
-
-        else -> "已登录，尚未拉取"
+            State.ERROR -> "拉取失败：${SyncStore.lastError}"
+            else -> {
+                val at = SyncStore.lastSyncAt
+                when {
+                    // 刚拉完：优先显示这次的结果，点「立即拉取」才看得见反馈
+                    lastMessage.isNotEmpty() && at > 0 -> "$lastMessage · ${formatTime(at)}"
+                    lastMessage.isNotEmpty() -> lastMessage
+                    at > 0 -> "上次拉取：${formatTime(at)} · ${SyncStore.lastCount} 个节点（只读）"
+                    else -> "已登录，尚未拉取"
+                }
+            }
+        }
     }
 
     fun init() {
@@ -182,25 +202,87 @@ object SyncEngine {
 
     // ---------- 拉取 ----------
 
-    fun syncNow(reason: String) {
+    /**
+     * 立即触发一次拉取，reason 只用于日志。
+     *
+     * [force] = true 时忽略本地缓存的版本号，强制全量拉一次（用户手动点「立即拉取」）。
+     * 不能只靠服务端版本号判断：版本没变时服务端会回 `unchanged`，客户端就什么都拿不到，
+     * 表现为「点了没反应」。自动/定时拉取仍走增量，流量可控。
+     */
+    fun syncNow(reason: String, force: Boolean = false) {
         if (!loggedIn()) {
             state = State.LOGGED_OUT
             notifyChanged()
             return
         }
-        scope.launch { doPull(reason) }
+        // 同步置位：协程调度可能晚于界面刷新，先让「正在拉取」立刻可见。
+        // 这里只通知 UI，不落盘（notifyChanged 会写 nodes.json，不能跑在主线程的点击回调里）。
+        if (state != State.PULLING) {
+            state = State.PULLING
+            onChange?.invoke()
+        }
+        scope.launch { pullLoop(reason, force) }
     }
 
-    private suspend fun doPull(reason: String) {
-        if (!mutex.tryLock()) return // 已有拉取在跑，等下一轮
+    /** 跑一轮拉取；结束后若期间有人排队，再由**持锁的这一个**补一轮（避免排队把 force 吞掉）。 */
+    private suspend fun pullLoop(reason: String, force: Boolean) {
+        var nextReason = reason
+        var nextForce = force
+        while (true) {
+            // 没拿到锁说明已有人在拉：排队位已记下，交给持锁的那个协程去补，这里直接退出。
+            if (!doPull(nextReason, nextForce)) return
+            val (hasQueued, queuedForce) = synchronized(pendingLock) {
+                val h = pendingPull
+                val f = pendingForce
+                pendingPull = false
+                pendingForce = false
+                h to f
+            }
+            if (!hasQueued) return
+            delay(300)
+            nextReason = "queued"
+            nextForce = queuedForce
+        }
+    }
+
+    /** @return 是否真的拿到了锁并执行了拉取 */
+    private suspend fun doPull(reason: String, force: Boolean): Boolean {
+        if (!mutex.tryLock()) {
+            // 已有拉取在跑：记下来，这一轮结束后再补一次。
+            // 必须保留 force 位，否则用户点了「立即拉取」却只等到一个 unchanged。
+            synchronized(pendingLock) {
+                pendingPull = true
+                if (force) pendingForce = true
+            }
+            return false
+        }
         try {
             state = State.PULLING
             notifyChanged()
             retryJob?.cancel()
+            pullOnce(reason, force)
+            return true
+        } catch (e: Exception) {
+            Logs.w(e)
+            SyncStore.lastError = e.message ?: "拉取异常"
+            state = State.ERROR
+            notifyChanged()
+            return true
+        } finally {
+            mutex.unlock()
+            SyncStore.saveNodes()
+        }
+    }
 
+    /** 一次拉取（含 unchanged 时的本地缺口修复）。调用方必须已持有 mutex。 */
+    private suspend fun pullOnce(reason: String, force: Boolean) {
+        var full = force
+        var repaired = false
+        while (true) {
             var path = "/api/v1/nodes"
-            if (SyncStore.lastVersion > 0) path += "?version=${SyncStore.lastVersion}"
-            Logs.d("sync pull: $reason $path")
+            // force/full：不带 version，服务端必定走全量分支
+            if (!full && SyncStore.lastVersion > 0) path += "?version=${SyncStore.lastVersion}"
+            Logs.d("sync pull: $reason${if (full) " (force)" else ""} $path")
 
             val r = SyncApi.get(SyncStore.server, path, SyncStore.token)
             if (!r.ok) {
@@ -213,6 +295,18 @@ object SyncEngine {
                 JSONObject()
             }
             if (obj.optBoolean("unchanged")) {
+                // 服务端说版本没变。这只能说明它那边没改动，不能说明本机还是完好的：
+                // 用户可能删过节点，App 数据也可能被清过。发现本地缺东西就立刻强制拉一次，
+                // 否则本地会永远停在这个缺口上。
+                val throttled = System.currentTimeMillis() - lastRepairAt < REPAIR_THROTTLE_MS
+                if (!repaired && hasMissingLocalNodes() && !throttled) {
+                    lastRepairAt = System.currentTimeMillis()
+                    repaired = true
+                    full = true
+                    Logs.d("sync unchanged 但本地缺节点，强制全量重拉")
+                    continue
+                }
+                // 注意：unchanged 也要刷新确认时间，见 finish()
                 finish(Stats(), unchanged = true)
                 return
             }
@@ -220,15 +314,20 @@ object SyncEngine {
             val arr = obj.optJSONArray("nodes") ?: JSONArray()
             val stats = applyNodes(version, arr)
             finish(stats, unchanged = false)
-        } catch (e: Exception) {
-            Logs.w(e)
-            SyncStore.lastError = e.message ?: "拉取异常"
-            state = State.ERROR
-            notifyChanged()
-        } finally {
-            mutex.unlock()
-            SyncStore.saveNodes()
+            return
         }
+    }
+
+    /**
+     * 本地落地记录里有节点，但对应的实体已经不在了（用户手动删了、App 数据被清过）。
+     * 这是唯一需要绕过服务端 `unchanged` 判断的信号。
+     */
+    private fun hasMissingLocalNodes(): Boolean {
+        if (SyncStore.nodes.isEmpty()) return false
+        for (ref in SyncStore.nodes.values.toList()) {
+            if (ProfileManager.getProfile(ref.localId) == null) return true
+        }
+        return false
     }
 
     private suspend fun applyNodes(version: Long, arr: JSONArray): Stats {
@@ -259,6 +358,10 @@ object SyncEngine {
             val bean = LinkParser.parse(link)
             if (bean == null) {
                 skipped++
+                // 解析不了且本地没有对应实体：这条记录永远无法落地，留着会让
+                // hasMissingLocalNodes() 恒为真 → 触发无休止的强制重拉。
+                // 直接丢掉引用；管理员修好链接后服务端版本会变，届时自然会重新建。
+                if (existing == null) SyncStore.nodes.remove(id)
                 Logs.w("skip unparsable link: ${o.optString("name")}")
                 continue
             }
@@ -328,6 +431,11 @@ object SyncEngine {
         retryDelayMs = 5_000
         state = State.IDLE
         SyncStore.lastError = ""
+        if (unchanged) {
+            // 服务端确认版本没变，等于本次拉取有效：刷新确认时间。
+            // 否则用户点「立即拉取」后「上次拉取」的时间戳纹丝不动，看起来像没生效。
+            SyncStore.lastSyncAt = System.currentTimeMillis()
+        }
         lastMessage = when {
             unchanged -> "已是最新（${SyncStore.lastCount} 个节点）"
             stats.changed -> buildString {

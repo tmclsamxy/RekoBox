@@ -187,6 +187,8 @@ set(PROJECT_SOURCES
         sync/SyncEngine.cpp
         sync/SyncEngine.hpp
         sync/SyncNotify.hpp
+        sync/TrafficReporter.cpp
+        sync/TrafficReporter.hpp
 
         sys/ExternalProcess.cpp
         sys/AutoRun.cpp

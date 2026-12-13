@@ -133,6 +133,7 @@ sudo bash <(curl -fsSL https://raw.githubusercontent.com/tmclsamxy/RekoBox/main/
 | `docs/04-account-sync.md` | 账号与节点池：只读订阅模型、网页控制台、接口、权限、离线策略、服务端部署 |
 | `docs/05-acl-permission-groups.md` | 权限组：账号/组/节点模型、迁移、按组鉴权、版本失效机制、测试与上线 |
 | `docs/06-macos-port.md` | macOS 移植方案：界面一致性结论、共享树决策、M2 工具链、TUN 权限、签名公证、风险清单 |
+| `docs/07-traffic-stats.md` | 流量统计与访问目标：按账号×节点×天、7 天保留策略、上报协议、控制台页面、验收清单 |
 
 ## 许可
 

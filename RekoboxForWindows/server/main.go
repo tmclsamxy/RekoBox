@@ -17,6 +17,7 @@ package main
 //   rekosync -groupnodes "套餐A=id1,id2"     # 设置权限组可访问的节点（覆盖）
 //   rekosync -usergroups "alice=套餐A"       # 设置账号所属权限组（覆盖）
 //   rekosync -acl closed                    # 未分组账号的策略（open|closed）
+//   rekosync -traffic-days 7                # 流量明细保留天数（累计总量不受影响）
 //   rekosync                                # 启动 HTTP 服务（网页控制台在 /admin）
 
 import (
@@ -57,6 +58,7 @@ func main() {
 		groupNodes = flag.String("groupnodes", "", `设置权限组可访问节点后退出，格式 "组名=节点id,节点id"`)
 		userGroups = flag.String("usergroups", "", `设置账号所属权限组后退出，格式 "账号=组名,组名"`)
 		aclPolicy  = flag.String("acl", "", "设置未分组账号的策略（open|closed）后退出，不传则不改动")
+		trafficDay = flag.Int("traffic-days", trafficDefaultRetention, "流量明细保留天数（含今天），累计总量不受影响")
 		showVer    = flag.Bool("version", false, "打印版本后退出")
 	)
 	flag.Parse()
@@ -78,6 +80,10 @@ func main() {
 	acl, err := OpenACLStore(*dataDir)
 	if err != nil {
 		log.Fatalf("打开权限组失败：%v", err)
+	}
+	traffic, err := OpenTrafficStore(*dataDir, *trafficDay)
+	if err != nil {
+		log.Fatalf("打开流量统计失败：%v", err)
 	}
 
 	switch {
@@ -230,7 +236,12 @@ func main() {
 		return
 	}
 
-	srv := NewServer(store, nodes, acl, serverVersion)
+	srv := NewServer(store, nodes, acl, serverVersion).UseTraffic(traffic)
+	// 流量统计的后台协程：定时刷盘 + 定时清理过期明细，退出时再刷一次
+	trafficCtx, stopTraffic := context.WithCancel(context.Background())
+	defer stopTraffic()
+	go traffic.Run(trafficCtx)
+
 	httpServer := &http.Server{
 		Addr:              *addr,
 		Handler:           srv.Handler(),
@@ -251,6 +262,7 @@ func main() {
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
 		_ = httpServer.Shutdown(ctx)
+		stopTraffic() // 让 traffic.Run 收尾刷盘
 		close(done)
 	}()
 
@@ -259,6 +271,7 @@ func main() {
 	version, _, _ := nodes.Version()
 	log.Printf("节点池：%d 条启用中，版本 %d；权限组：%d 个，未分组账号策略 %s；网页控制台 http://%s/admin",
 		len(nodes.List()), version, acl.Count(), acl.Policy(), displayAddr(*addr))
+	log.Printf("流量统计：明细保留最近 %d 天（含今天），累计总量永久保留", traffic.Retention())
 	if ungrouped := store.UngroupedUsers(); len(ungrouped) > 0 && acl.Policy() == PolicyOpen {
 		log.Printf("提示：%d 个账号未分配权限组，当前策略下可见全部节点（改成 -acl closed 即收紧）",
 			len(ungrouped))

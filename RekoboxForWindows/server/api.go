@@ -9,10 +9,13 @@ package main
 //   POST /api/v1/auth/logout     注销，吊销当前令牌
 //   GET  /api/v1/auth/me         校验令牌 + 回带账号角色
 //   GET  /api/v1/nodes           拉取节点池（只读；禁用节点不下发）
+//   POST /api/v1/traffic/report  上报本机流量增量 + 访问目标（只写自己账号，见 traffic.go）
 //
 // 管理端接口（role=admin）在 admin.go；网页控制台挂在 /admin。
 //
-// 只读约束：节点池由管理员统一维护，客户端没有任何写入入口。
+// 只读约束：节点池由管理员统一维护，客户端没有任何入口能改动节点。
+// 流量上报是唯一的客户端写入通道，而且账号取自令牌、不接受请求体里的账号字段，
+// 所以任何人也写不进别人的统计。
 // 旧的 /api/v1/vault（双向快照）保留 GET 兼容，PUT 直接 403。
 //
 // 可见性：GET /api/v1/nodes 不再是「全量节点池」，而是「该账号权限组允许的节点」，
@@ -35,6 +38,7 @@ type Server struct {
 	store   *Store
 	nodes   *NodeStore
 	acl     *ACLStore
+	traffic *TrafficStore
 	limiter *loginLimiter
 	started time.Time
 	version string
@@ -51,6 +55,13 @@ func NewServer(store *Store, nodes *NodeStore, acl *ACLStore, version string) *S
 	}
 }
 
+// UseTraffic 挂上流量统计。没挂时上报接口回 503，其余功能照常——
+// 这样旧的调用点（测试、只读部署）不需要改签名。
+func (s *Server) UseTraffic(t *TrafficStore) *Server {
+	s.traffic = t
+	return s
+}
+
 func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/api/v1/health", s.withLog(s.handleHealth))
@@ -58,6 +69,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/api/v1/auth/logout", s.withLog(s.handleLogout))
 	mux.HandleFunc("/api/v1/auth/me", s.withLog(s.handleMe))
 	mux.HandleFunc("/api/v1/nodes", s.withLog(s.handleNodes))
+	mux.HandleFunc("/api/v1/traffic/report", s.withLog(s.handleTrafficReport))
 	mux.HandleFunc("/api/v1/vault", s.withLog(s.handleVaultLegacy))
 	mux.HandleFunc("/api/v1/admin/", s.withLog(s.handleAdmin))
 	mux.HandleFunc("/admin", s.serveAdminPage)
@@ -305,6 +317,77 @@ func (s *Server) handleNodes(w http.ResponseWriter, r *http.Request) {
 		"read_only":  true,
 		"restricted": restricted,
 		"nodes":      list,
+	})
+}
+
+// handleTrafficReport 接收客户端上报的流量增量与访问目标。
+//
+// 账号来自令牌，请求体里没有（也不接受）user 字段——这样谁都无法给别人刷统计。
+// 只接受增量：客户端上报成功后才清缓冲，服务端只做累加（见 traffic.go 顶部说明）。
+func (s *Server) handleTrafficReport(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeErr(w, http.StatusMethodNotAllowed, "method_not_allowed", "只支持 POST")
+		return
+	}
+	u := s.requireUser(w, r)
+	if u == nil {
+		return
+	}
+	if s.traffic == nil {
+		writeErr(w, http.StatusServiceUnavailable, "traffic_disabled", "服务端未启用流量统计")
+		return
+	}
+
+	var req struct {
+		Date  string        `json:"date"`
+		Items []TrafficItem `json:"items"`
+		Hosts []HostItem    `json:"hosts"`
+	}
+	if err := decodeJSON(w, r, &req); err != nil {
+		writeErr(w, http.StatusBadRequest, "bad_request", err.Error())
+		return
+	}
+	if len(req.Items) > trafficMaxItemsPerReport {
+		writeErr(w, http.StatusBadRequest, "too_many_items",
+			"items 最多 "+strconv.Itoa(trafficMaxItemsPerReport)+" 条")
+		return
+	}
+	if len(req.Hosts) > trafficMaxHostsPerReport {
+		writeErr(w, http.StatusBadRequest, "too_many_hosts",
+			"hosts 最多 "+strconv.Itoa(trafficMaxHostsPerReport)+" 条")
+		return
+	}
+	if len(req.Items) == 0 && len(req.Hosts) == 0 {
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "accepted": 0, "date": req.Date})
+		return
+	}
+
+	// 客户端可能只报 node id；名字缺失时用节点池里的当前名字兜底，
+	// 这样即使客户端不上报名，控制台也不会显示一串 id。
+	for i := range req.Items {
+		if strings.TrimSpace(req.Items[i].Name) != "" || req.Items[i].Node == "" {
+			continue
+		}
+		if n, ok := s.nodes.Lookup(req.Items[i].Node); ok {
+			req.Items[i].Name = n.Name
+		}
+	}
+
+	accepted, err := s.traffic.Report(u.Name, req.Date, req.Items, req.Hosts)
+	if errors.Is(err, ErrTrafficDate) {
+		writeErr(w, http.StatusBadRequest, "stale_date",
+			"上报日期超出保留窗口（只收最近 "+strconv.Itoa(s.traffic.Retention())+" 天）")
+		return
+	}
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "internal", err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":             true,
+		"accepted":       accepted,
+		"date":           req.Date,
+		"retention_days": s.traffic.Retention(),
 	})
 }
 

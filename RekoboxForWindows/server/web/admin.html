@@ -375,6 +375,48 @@
   .pickrow .addr { font-family: var(--mono); color: var(--muted); font-size: 11.5px; white-space: nowrap; }
   .pickrow.off { opacity: .55; }
 
+  /* ---------- 流量统计 ---------- */
+  .subhead {
+    display: flex; align-items: baseline; gap: 8px; flex-wrap: wrap;
+    padding: 10px 14px;
+    font-size: 11.5px; font-weight: 600; letter-spacing: .04em;
+    text-transform: uppercase; color: var(--muted);
+    background: var(--panel-2);
+    border-top: 1px solid var(--line);
+    border-bottom: 1px solid var(--line);
+  }
+  .subhead .hint { text-transform: none; letter-spacing: 0; font-weight: 400; }
+  .daystrip { display: flex; flex-wrap: wrap; gap: 6px; padding: 0 14px 12px; }
+  .daychip {
+    border: 1px solid var(--line); border-radius: 9px;
+    padding: 5px 9px; background: var(--panel); cursor: pointer;
+    font: inherit; text-align: left; color: var(--text);
+    min-width: 96px;
+  }
+  .daychip:hover { background: var(--panel-2); }
+  .daychip.active { border-color: var(--accent); background: var(--accent-soft); }
+  .daychip .d { font-size: 11px; color: var(--muted); font-variant-numeric: tabular-nums; }
+  .daychip .t { font-size: 12.5px; font-weight: 600; font-variant-numeric: tabular-nums; }
+  td.num, th.num { text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; }
+  td.num .up { color: var(--warn); }
+  td.num .down { color: var(--ok); }
+  .hostwrap { padding: 6px 14px 16px; }
+  .hostuser { padding: 10px 0; border-bottom: 1px dashed var(--line); }
+  .hostuser:last-child { border-bottom: 0; }
+  .hostuser .u { font-size: 13px; font-weight: 600; margin-bottom: 7px; }
+  .hostuser .u small { color: var(--muted); font-weight: 400; margin-left: 6px; }
+  .hostchips { display: flex; flex-wrap: wrap; gap: 6px; }
+  .hostchip {
+    display: inline-flex; align-items: baseline; gap: 5px;
+    border: 1px solid var(--line); border-radius: 999px;
+    padding: 3px 10px; font-size: 12px; background: var(--panel-2);
+  }
+  .hostchip.ip { border-style: dashed; }
+  .hostchip .n { font-weight: 550; }
+  .hostchip .h { font-family: var(--mono); font-size: 10.5px; color: var(--muted); }
+  .hostchip .c { font-size: 10.5px; color: var(--muted); font-variant-numeric: tabular-nums; }
+  .hostempty { padding: 6px 0; color: var(--muted); font-size: 12.5px; }
+
   @media (max-width: 720px) {
     header.top { padding: 10px 14px; gap: 8px; }
     header.top .meta { display: none; }
@@ -431,12 +473,14 @@
       <div class="card"><div class="k">账号数</div><div class="v" id="statUsers">–</div></div>
       <div class="card"><div class="k">权限组</div><div class="v" id="statGroups">–<small id="statUngrouped"></small></div></div>
       <div class="card"><div class="k">节点池版本</div><div class="v" id="statVersion">–<small id="statUpdated"></small></div></div>
+      <div class="card"><div class="k">今日流量</div><div class="v" id="statTraffic">–<small id="statTrafficTotal"></small></div></div>
     </div>
 
     <div class="tabs">
       <button class="tab active" data-tab="nodes">节点管理</button>
       <button class="tab" data-tab="groups">权限组</button>
       <button class="tab" data-tab="users">账号管理</button>
+      <button class="tab" data-tab="traffic">流量统计</button>
       <button class="tab" data-tab="doc">接入说明</button>
     </div>
 
@@ -584,6 +628,69 @@
       </div>
     </section>
 
+    <!-- 流量统计 -->
+    <section class="panel" id="tab-traffic" style="display:none">
+      <div class="toolbar">
+        <label class="hint" for="trafficDate">日期</label>
+        <select id="trafficDate" style="width:168px"></select>
+        <button class="btn btn-sm" id="btnTrafficReload">刷新</button>
+        <div class="spacer"></div>
+        <span class="hint" id="trafficHint">明细只保留最近 7 天；累计总量永久保留</span>
+      </div>
+
+      <div class="cards" style="padding:14px 14px 0;margin-bottom:10px;">
+        <div class="card"><div class="k">当日上行</div><div class="v" id="trDayUp">–</div></div>
+        <div class="card"><div class="k">当日下行</div><div class="v" id="trDayDown">–</div></div>
+        <div class="card"><div class="k">最近 7 天合计</div><div class="v" id="trWeek">–</div></div>
+        <div class="card"><div class="k">累计总量（不清洗）</div><div class="v" id="trTotal">–</div></div>
+      </div>
+
+      <div class="daystrip" id="trDays"></div>
+
+      <div class="subhead">按账号 <span class="hint" id="trUserHint"></span></div>
+      <div class="tablewrap">
+        <table>
+          <thead>
+            <tr>
+              <th>账号</th>
+              <th style="width:84px;">节点数</th>
+              <th style="width:120px;">上行</th>
+              <th style="width:120px;">下行</th>
+              <th style="width:120px;">当日合计</th>
+              <th class="hide-sm" style="width:132px;">最近 7 天</th>
+              <th class="hide-sm" style="width:132px;">累计</th>
+            </tr>
+          </thead>
+          <tbody id="trUserBody"></tbody>
+        </table>
+      </div>
+      <div class="empty" id="trUserEmpty" style="display:none">
+        <b>这一天还没有流量上报</b>
+        客户端登录后连上节点，每分钟上报一次增量；未登录或只连本地节点时不上报。
+      </div>
+
+      <div class="subhead">按账号 · 节点</div>
+      <div class="tablewrap">
+        <table>
+          <thead>
+            <tr>
+              <th>账号</th>
+              <th>节点</th>
+              <th style="width:120px;">上行</th>
+              <th style="width:120px;">下行</th>
+              <th style="width:120px;">当日合计</th>
+              <th class="hide-sm" style="width:130px;">累计上行</th>
+              <th class="hide-sm" style="width:130px;">累计下行</th>
+            </tr>
+          </thead>
+          <tbody id="trNodeBody"></tbody>
+        </table>
+      </div>
+
+      <div class="subhead">访问目标 <span class="hint">域名 / IP 已尽量换成可读名称，识别不了的保留原始值</span></div>
+      <div class="hostwrap" id="trHostBody"></div>
+    </section>
+
     <!-- 说明 -->
     <section class="panel" id="tab-doc" style="display:none">
       <div class="doc">
@@ -592,8 +699,10 @@
         登录后自动拉一次节点；之后每次启动、每 30 分钟、以及手动点「立即拉取」时更新。
         <h4>只读模型</h4>
         客户端登录后只有一个数据入口 <code>GET /api/v1/nodes</code>。
-        服务端不存在任何客户端上传接口，<code>PUT /api/v1/vault</code> 一律返回 403。
-        因此任何一个用户都无法改动别人看到的节点列表。
+        服务端不存在任何能改动节点的客户端接口，<code>PUT /api/v1/vault</code> 一律返回 403。
+        因此任何一个用户都无法改动别人看到的节点列表。<br>
+        唯一的客户端写入是 <code>POST /api/v1/traffic/report</code>（流量统计），
+        账号取自登录令牌、请求体里没有账号字段，所以谁也写不进别人的数据。
         <h4>权限组（谁能拉哪些节点）</h4>
         在「权限组」页签建组 → 点「配置节点」勾上这个组能访问的节点 → 再到「账号管理」把账号分配进去。
         一个账号可以属于多个组，可见节点取并集；管理员账号不受限制，始终能看到全部节点。<br>
@@ -617,10 +726,22 @@ rekosync -groups                          # 列权限组
 rekosync -groupnodes "套餐A=id1,id2"       # 配置可访问节点
 rekosync -usergroups "alice=套餐A"         # 分配权限组
 rekosync -acl closed                      # 未分组账号看不到节点</pre>
+        <h4>流量统计（「流量统计」页签）</h4>
+        客户端登录后，每 60 秒把本机在<b>云端节点</b>上的流量增量报到服务端
+        <code>POST /api/v1/traffic/report</code>；停止代理时再补报一次。<br>
+        明细按「账号 × 节点 × 天」存 <code>data/traffic/day-YYYY-MM-DD.json</code>，
+        <b>只保留最近 7 天</b>，过期文件由后台协程自动删除（也可用 <code>-traffic-days</code> 改）；
+        累计总和存 <code>data/traffic/totals.json</code>，<b>永不清理</b>——删账号、删节点都不影响它。<br>
+        访问目标来自客户端连过的域名/IP 汇总，落盘保留原始值，展示时才换成可读名
+        （如 <code>www.baidu.com → 百度</code>）；识别不了的原样显示，IP 用虚线框标出。<br>
+        只上报本机连过的<b>云端节点</b>；本地自建节点、未登录、离线期间不会产生数据。
+        服务端只收增量，重复上报会重复计数，所以客户端拿到 2xx 才会清待发缓冲。
         <h4>接口一览</h4>
         <div class="kv">
           <div class="k"><code>POST /api/v1/auth/login</code></div><div>{username, password, device} → {token, user.role, user.groups}</div>
           <div class="k"><code>GET /api/v1/nodes</code></div><div>已登录账号：<b>其权限组内</b>启用中的节点（只读）</div>
+          <div class="k"><code>POST /api/v1/traffic/report</code></div><div>已登录账号：{date, items:[{node, name?, up, down}], hosts:[{host, count}]}，只写自己（增量）</div>
+          <div class="k"><code>GET /api/v1/admin/traffic</code></div><div>管理员：?date=YYYY-MM-DD，按账号×节点明细 + 7 天趋势 + 累计 + 访问目标</div>
           <div class="k"><code>GET /api/v1/admin/nodes</code></div><div>管理员：全量节点（含禁用）</div>
           <div class="k"><code>POST /api/v1/admin/nodes</code></div><div>管理员：{links, group, remark} 批量录入</div>
           <div class="k"><code>PATCH /api/v1/admin/nodes/{id}</code></div><div>管理员：改名/分组/备注/启用/换链接</div>
@@ -758,6 +879,8 @@ rekosync -acl closed                      # 未分组账号看不到节点</pre>
     picked: new Set(),    // 节点选择器里的勾选状态
     ugrpTarget: null,     // 正在分配权限组的账号
     ugrpPicked: new Set(),
+    traffic: null,        // 最近一次拿到的流量统计
+    trafficDate: "",      // 当前查看的日期（YYYY-MM-DD），空 = 今天
     timer: 0,
   };
 
@@ -883,7 +1006,9 @@ rekosync -acl closed                      # 未分组账号看不到节点</pre>
       // 有弹窗开着就别自动刷新，否则正在勾选的节点列表会被覆盖
       const busy = ["editMask", "passMask", "groupMask", "nodesMask", "ugrpMask"]
         .some((id) => $(id).classList.contains("open"));
-      if (!busy && state.tab !== "doc") refreshAll(true).catch(() => {});
+      if (busy || state.tab === "doc") return;
+      refreshAll(true).catch(() => {});
+      if (state.tab === "traffic") loadTraffic(true).catch(() => {});
     }, 20000);
   }
 
@@ -960,6 +1085,13 @@ rekosync -acl closed                      # 未分组账号看不到节点</pre>
       '<small>' + esc(ov.users && ov.users.ungrouped ? ov.users.ungrouped + " 个账号未分组" : "") + "</small>";
     $("statVersion").innerHTML = esc(n.version == null ? "–" : n.version) +
       '<small>' + esc(n.updated_at ? fmtTime(n.updated_at) : "") + "</small>";
+    const tr = ov.traffic;
+    if (tr) {
+      $("statTraffic").innerHTML = esc(fmtBytesShort(Number(tr.today_up || 0) + Number(tr.today_down || 0))) +
+        "<small>累计 " + esc(fmtBytesShort(Number(tr.total_up || 0) + Number(tr.total_down || 0))) + "</small>";
+    } else {
+      $("statTraffic").innerHTML = "–<small>未启用</small>";
+    }
     $("topMeta").innerHTML = '<span class="dot"></span>' +
       esc(state.server.replace(/^https?:\/\//, "")) + " · v" + esc(s.version || "?") +
       " · 运行 " + esc(fmtUptime(s.uptime_sec));
@@ -1561,10 +1693,141 @@ rekosync -acl closed                      # 未分组账号看不到节点</pre>
       $("tab-nodes").style.display = state.tab === "nodes" ? "" : "none";
       $("tab-groups").style.display = state.tab === "groups" ? "" : "none";
       $("tab-users").style.display = state.tab === "users" ? "" : "none";
+      $("tab-traffic").style.display = state.tab === "traffic" ? "" : "none";
       $("tab-doc").style.display = state.tab === "doc" ? "" : "none";
       if (state.tab !== "nodes") $("addDrawer").classList.remove("open");
       if (state.tab === "groups" || state.tab === "users") renderGroups();
+      if (state.tab === "traffic") {
+        // 流量页按需拉，避免每 20 秒给所有页签都发一次请求
+        loadTraffic().catch((e) => toast(e.message, "err"));
+      }
     });
+  });
+
+  // ---------- 流量统计 ----------
+
+  function fmtBytes(v) {
+    const n = Number(v) || 0;
+    if (n <= 0) return "0";
+    const units = ["B", "KB", "MB", "GB", "TB", "PB"];
+    let i = 0, x = n;
+    while (x >= 1024 && i < units.length - 1) { x /= 1024; i++; }
+    const s = i === 0 ? String(Math.round(x)) : x.toFixed(x >= 100 ? 0 : 1);
+    return s + " " + units[i];
+  }
+
+  // 概览卡片位置窄，去掉空格、再省一位小数，避免折行
+  function fmtBytesShort(v) {
+    return fmtBytes(v).replace(" ", "");
+  }
+
+  function shortDay(d) { return String(d || "").slice(5); }
+
+  async function loadTraffic(quiet) {
+    const q = state.trafficDate ? "?date=" + encodeURIComponent(state.trafficDate) : "";
+    try {
+      const data = await api("/api/v1/admin/traffic" + q);
+      state.traffic = data;
+      state.trafficDate = data.date || state.trafficDate;
+      renderTraffic();
+    } catch (err) {
+      if (!quiet) toast(err.message, "err");
+      $("trafficHint").textContent = err.message;
+    }
+  }
+
+  function renderTraffic() {
+    const t = state.traffic || {};
+    const rd = t.retention_days || 7;
+
+    $("trafficHint").textContent =
+      "明细只保留最近 " + rd + " 天（过期自动清理）；累计总量永久保留";
+
+    $("trDayUp").textContent = fmtBytes(t.day_up);
+    $("trDayDown").textContent = fmtBytes(t.day_down);
+    $("trWeek").innerHTML = fmtBytes(t.week_up) + "↑ " + fmtBytes(t.week_down) + "↓";
+    $("trTotal").innerHTML = fmtBytes(t.total_up) + "↑ " + fmtBytes(t.total_down) + "↓";
+
+    // 日期下拉（新的在前）
+    const dates = (t.dates || []).slice().reverse();
+    $("trafficDate").innerHTML = dates.map((d) =>
+      '<option value="' + esc(d) + '"' + (d === t.date ? " selected" : "") + ">" +
+      esc(d) + (d === dates[0] ? "（今天）" : "") + "</option>").join("");
+
+    // 最近 7 天的小卡片，点一下切到那天
+    $("trDays").innerHTML = (t.days || []).map((d) => {
+      const total = Number(d.up || 0) + Number(d.down || 0);
+      return '<button type="button" class="daychip' + (d.date === t.date ? " active" : "") +
+        '" data-day="' + esc(d.date) + '">' +
+        '<span class="d">' + esc(shortDay(d.date)) + "</span><br>" +
+        '<span class="t">' + esc(total > 0 ? fmtBytes(total) : "—") + "</span></button>";
+    }).join("");
+
+    // 按账号
+    const users = t.users || [];
+    const userCount = users.length;
+    $("trUserHint").textContent = userCount
+      ? "共 " + userCount + " 个账号有记录" + (t.updated_at ? " · 更新于 " + fmtTime(t.updated_at) : "")
+      : "";
+    $("trUserBody").innerHTML = users.map((u) => (
+      "<tr>" +
+        '<td class="name">' + esc(u.user) + "</td>" +
+        '<td class="num">' + esc(u.nodes || 0) + "</td>" +
+        '<td class="num"><span class="up">' + esc(fmtBytes(u.up)) + "</span></td>" +
+        '<td class="num"><span class="down">' + esc(fmtBytes(u.down)) + "</span></td>" +
+        '<td class="num">' + esc(fmtBytes(Number(u.up || 0) + Number(u.down || 0))) + "</td>" +
+        '<td class="num hide-sm">' + esc(fmtBytes(Number(u.week_up || 0) + Number(u.week_down || 0))) + "</td>" +
+        '<td class="num hide-sm">' + esc(fmtBytes(Number(u.total_up || 0) + Number(u.total_down || 0))) + "</td>" +
+      "</tr>"
+    )).join("");
+    $("trUserEmpty").style.display = users.length ? "none" : "block";
+
+    // 按账号 × 节点
+    $("trNodeBody").innerHTML = (t.rows || []).map((r) => (
+      "<tr>" +
+        '<td class="name">' + esc(r.user) + "</td>" +
+        "<td>" + esc(r.node_name || r.node || "—") + "</td>" +
+        '<td class="num"><span class="up">' + esc(fmtBytes(r.up)) + "</span></td>" +
+        '<td class="num"><span class="down">' + esc(fmtBytes(r.down)) + "</span></td>" +
+        '<td class="num">' + esc(fmtBytes(Number(r.up || 0) + Number(r.down || 0))) + "</td>" +
+        '<td class="num hide-sm">' + esc(fmtBytes(r.total_up)) + "</td>" +
+        '<td class="num hide-sm">' + esc(fmtBytes(r.total_down)) + "</td>" +
+      "</tr>"
+    )).join("");
+
+    // 访问目标
+    const hosts = t.hosts || [];
+    $("trHostBody").innerHTML = hosts.length ? hosts.map((h) => (
+      '<div class="hostuser">' +
+        '<div class="u">' + esc(h.user) + "<small>共 " + esc(h.total || 0) + " 次访问</small></div>" +
+        '<div class="hostchips">' +
+          (h.hosts || []).map((x) => {
+            const name = x.label || x.host;
+            return '<span class="hostchip' + (x.kind === "ip" ? " ip" : "") + '"' +
+              ' title="' + esc(x.host) + '">' +
+              '<span class="n">' + esc(name) + "</span>" +
+              (x.label ? '<span class="h">' + esc(x.host) + "</span>" : "") +
+              '<span class="c">×' + esc(x.count) + "</span></span>";
+          }).join("") +
+        "</div>" +
+      "</div>"
+    )).join("") : '<div class="hostempty">这一天没有访问目标记录。客户端默认会上报连接过的域名/IP 汇总；关闭连接记录或未登录时为空。</div>';
+  }
+
+  $("trafficDate").addEventListener("change", (e) => {
+    state.trafficDate = e.target.value;
+    loadTraffic().catch((err) => toast(err.message, "err"));
+  });
+
+  $("btnTrafficReload").addEventListener("click", () => {
+    loadTraffic().then(() => toast("流量统计已刷新", "ok")).catch((err) => toast(err.message, "err"));
+  });
+
+  $("trDays").addEventListener("click", (e) => {
+    const chip = e.target.closest("[data-day]");
+    if (!chip) return;
+    state.trafficDate = chip.dataset.day;
+    loadTraffic().catch((err) => toast(err.message, "err"));
   });
 
   // ---------- 启动 ----------

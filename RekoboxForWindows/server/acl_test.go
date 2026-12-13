@@ -21,12 +21,13 @@ import (
 )
 
 type testEnv struct {
-	t     *testing.T
-	dir   string
-	store *Store
-	nodes *NodeStore
-	acl   *ACLStore
-	ts    *httptest.Server
+	t       *testing.T
+	dir     string
+	store   *Store
+	nodes   *NodeStore
+	acl     *ACLStore
+	traffic *TrafficStore
+	ts      *httptest.Server
 }
 
 func newTestEnv(t *testing.T) *testEnv {
@@ -44,10 +45,14 @@ func newTestEnv(t *testing.T) *testEnv {
 	if err != nil {
 		t.Fatalf("OpenACLStore: %v", err)
 	}
-	srv := NewServer(store, nodes, acl, "test")
+	traffic, err := OpenTrafficStore(dir, trafficDefaultRetention)
+	if err != nil {
+		t.Fatalf("OpenTrafficStore: %v", err)
+	}
+	srv := NewServer(store, nodes, acl, "test").UseTraffic(traffic)
 	ts := httptest.NewServer(srv.Handler())
 	t.Cleanup(ts.Close)
-	return &testEnv{t: t, dir: dir, store: store, nodes: nodes, acl: acl, ts: ts}
+	return &testEnv{t: t, dir: dir, store: store, nodes: nodes, acl: acl, traffic: traffic, ts: ts}
 }
 
 // seedNodes 录入 n 条可用节点，返回它们的 id（按录入顺序）。

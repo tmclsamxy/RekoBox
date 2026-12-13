@@ -8,6 +8,7 @@ package main
 //
 // 路由（前缀 /api/v1/admin/，末尾路径由 handleAdmin 分发）：
 //   GET    overview                服务器与节点池概览
+//   GET    traffic?date=YYYY-MM-DD 流量统计（按账号×节点明细 / 七天趋势 / 累计 / 访问目标）
 //   GET    nodes                   节点全量（含禁用）
 //   POST   nodes                   {links:"...\n...", group, remark} 批量录入
 //   PATCH  nodes/<id>              改名称/分组/备注/启用/链接
@@ -93,6 +94,12 @@ func (s *Server) handleAdmin(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		s.adminOverview(w, u)
+	case rest == "traffic":
+		if r.Method != http.MethodGet {
+			writeErr(w, http.StatusMethodNotAllowed, "method_not_allowed", "只支持 GET")
+			return
+		}
+		s.adminTraffic(w, r)
 	case rest == "nodes":
 		switch r.Method {
 		case http.MethodGet:
@@ -184,7 +191,65 @@ func (s *Server) adminOverview(w http.ResponseWriter, me *User) {
 			"groups":         s.acl.Count(),
 			"default_policy": s.acl.Policy(),
 		},
+		"traffic": s.trafficSummary(),
 	})
+}
+
+// trafficSummary 给概览卡片用的三个数：今天、最近七天、永久累计。
+// 没开流量统计时回 nil，前端据此隐藏卡片。
+func (s *Server) trafficSummary() any {
+	if s.traffic == nil {
+		return nil
+	}
+	todayUp, todayDown, totalUp, totalDown, days := s.traffic.Summary(time.Now())
+	return map[string]any{
+		"today_up":       todayUp,
+		"today_down":     todayDown,
+		"total_up":       totalUp,
+		"total_down":     totalDown,
+		"retention_days": days,
+	}
+}
+
+// ---- 流量统计 ----
+
+// adminTraffic 返回某一页「流量统计」所需的全部数据。
+//
+// 明细只保留最近 N 天（默认 7），累计总量（totals）永不清洗；
+// 两者一起返回，前端在同一张表里同时展示「当日」与「累计」。
+func (s *Server) adminTraffic(w http.ResponseWriter, r *http.Request) {
+	if s.traffic == nil {
+		writeErr(w, http.StatusServiceUnavailable, "traffic_disabled", "服务端未启用流量统计")
+		return
+	}
+	date := strings.TrimSpace(r.URL.Query().Get("date"))
+	if date != "" {
+		if _, err := time.ParseInLocation(trafficDateLayout, date, time.Local); err != nil {
+			writeErr(w, http.StatusBadRequest, "bad_request", "date 必须是 YYYY-MM-DD")
+			return
+		}
+	}
+
+	view := s.traffic.Snapshot(date, time.Now())
+
+	// 节点名以节点池为准（客户端上报的名字可能是旧的，节点也可能已改名/删除）
+	for i := range view.Rows {
+		if n, ok := s.nodes.Lookup(view.Rows[i].Node); ok && n.Name != "" {
+			view.Rows[i].NodeName = n.Name
+		}
+		if view.Rows[i].NodeName == "" {
+			view.Rows[i].NodeName = "（已删除的节点 " + view.Rows[i].Node + "）"
+		}
+	}
+	for i := range view.Totals {
+		if n, ok := s.nodes.Lookup(view.Totals[i].Node); ok && n.Name != "" {
+			view.Totals[i].Name = n.Name
+		}
+		if view.Totals[i].Name == "" {
+			view.Totals[i].Name = "（已删除的节点 " + view.Totals[i].Node + "）"
+		}
+	}
+	writeJSON(w, http.StatusOK, view)
 }
 
 // ---- 节点 ----

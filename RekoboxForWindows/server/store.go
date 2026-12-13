@@ -7,6 +7,7 @@ package main
 //   tokens.json           令牌表（键为令牌 SHA-256）
 //   acl.json              权限组 + 未分组账号的兜底策略（见 acl.go）
 //   vaults/<user>.json    旧版按账号快照（已废弃，不再读写）
+//   traffic/              流量统计（见 traffic.go）：day-YYYY-MM-DD.json 只留 7 天，totals.json 永不清理
 //
 // 所有写入都走「临时文件 + rename」，断电最多丢最后一次写，不会写出半截 JSON。
 

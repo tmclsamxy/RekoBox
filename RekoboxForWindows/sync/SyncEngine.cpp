@@ -12,6 +12,7 @@
 #include "fmt/includes.h"
 #include "main/NekoGui.hpp"
 #include "sync/SyncModel.hpp"
+#include "sync/TrafficReporter.hpp"
 
 // GroupUpdater.cpp 里的收尾修正（security 取值归一化），直接复用已有实现
 namespace NekoGui_sub {
@@ -133,9 +134,24 @@ namespace NekoGui_sync {
         setState(state.loggedIn() ? State::Idle : State::LoggedOut);
         restartTimer();
 
+        // 流量上报：先记基线再开定时器，避免把启动前的累计值当增量报上去
+        TrafficReporter::instance()->init();
+
         // 启动 3 秒后拉一次：等主窗口把节点列表铺好，避免刷新时机太早
         QTimer::singleShot(3000, this, [this] {
             if (state.loggedIn()) syncNow("startup");
+        });
+    }
+
+    void SyncEngine::postTraffic(const QJsonObject &body,
+                                 const std::function<void(bool, const QString &)> &cb) {
+        if (!state.loggedIn()) {
+            if (cb) cb(false, QObject::tr("未登录，不上报流量"));
+            return;
+        }
+        prepareApi();
+        api->post("/api/v1/traffic/report", body, [cb](const ApiResult &r) {
+            if (cb) cb(r.ok(), r.error);
         });
     }
 

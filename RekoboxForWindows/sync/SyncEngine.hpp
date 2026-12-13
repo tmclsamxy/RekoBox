@@ -1,8 +1,11 @@
 #pragma once
 
 #include <QJsonArray>
+#include <QJsonObject>
 #include <QObject>
 #include <QTimer>
+
+#include <functional>
 
 #include "SyncApi.hpp"
 #include "SyncStore.hpp"
@@ -71,6 +74,10 @@ namespace NekoGui_sync {
 
         // 只读模式：本地改动不再上传。保留空实现供 db 层回调调用。
         void noteLocalChange();
+
+        // 流量上报（TrafficReporter 用）：复用同一套服务器地址 / 令牌 / 代理设置。
+        // 未登录时直接回调失败，不排队。
+        void postTraffic(const QJsonObject &body, const std::function<void(bool ok, const QString &err)> &cb);
 
         void persistState();
 

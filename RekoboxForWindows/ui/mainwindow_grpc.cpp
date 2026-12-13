@@ -5,6 +5,7 @@
 #include "db/ConfigBuilder.hpp"
 #include "db/traffic/TrafficLooper.hpp"
 #include "rpc/gRPC.h"
+#include "sync/TrafficReporter.hpp"
 #include "ui/widget/MessageBoxTimer.h"
 
 #include <QTimer>
@@ -455,6 +456,9 @@ void MainWindow::neko_stop(bool crash, bool sem) {
         // 停止后立即把速率显示归零：loop 线程要等下一轮才会清，这中间会残留旧值
         NekoGui_traffic::trafficLooper->ResetRates();
         runOnUiThread([=] { refresh_status("STOP"); });
+
+        // 停止代理时把这一段用掉的流量与访问目标补报一次（异步；失败就留到下一轮）
+        NekoGui_sync::TrafficReporter::requestFlush();
 
         if (!crash) {
             bool rpcOK;

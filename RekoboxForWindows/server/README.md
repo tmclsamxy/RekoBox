@@ -16,6 +16,7 @@
 
 - [`docs/04-account-sync.md`](../../docs/04-account-sync.md) —— 账号与只读节点池
 - [`docs/05-acl-permission-groups.md`](../../docs/05-acl-permission-groups.md) —— 权限组升级（模型 / 迁移 / 验证）
+- [`docs/07-traffic-stats.md`](../../docs/07-traffic-stats.md) —— 流量统计与访问目标（模型 / 上报协议 / 保留策略 / 验收）
 
 ## 功能
 
@@ -26,8 +27,9 @@
 | **权限组** | 组 ↔ 节点多对多，账号 ↔ 组多对多；`GET /nodes` 只下发本账号组内的节点，多组取并集；未分组账号按兜底策略（`open` 全量 / `closed` 无）处理 |
 | 只读下发 | 客户端只有一个数据入口 `GET /api/v1/nodes`；旧的 `PUT /api/v1/vault` 返回 403 |
 | 即时生效 | 权限组或归属一改就把节点池版本 +1，客户端下一轮拉取（含 `?version=` 增量）自动拿到新结果，不用改客户端、不用重新登录 |
-| 网页控制台 | 节点增删改排序启停、**权限组增删改与节点勾选**、账号增删改禁与分组、概览统计，纯静态单文件内嵌 |
-| 数据落盘 | `data/nodes.json` + `data/acl.json` + `data/users.json` + `data/tokens.json`，写入走临时文件+rename |
+| 网页控制台 | 节点增删改排序启停、**权限组增删改与节点勾选**、账号增删改禁与分组、**流量统计**（按账号×节点、按日期、访问目标）、概览统计，纯静态单文件内嵌 |
+| 流量统计 | 客户端每 60 秒上报增量 → 按「账号 × 节点 × 天」落盘，上行/下行分开；**明细只留最近 7 天**（`-traffic-days`），过期文件自动清理；**累计总量永不清洗**；访问目标（域名/IP 汇总）尽量换成可读名（`www.baidu.com → 百度`） |
+| 数据落盘 | `data/nodes.json` + `data/acl.json` + `data/users.json` + `data/tokens.json` + `data/traffic/day-YYYY-MM-DD.json`（7 天）+ `data/traffic/totals.json`（永久），写入走临时文件+rename |
 
 ## 预编译二进制（Release 附件）
 
@@ -189,6 +191,7 @@ bash ../libs/build_linux_sync.sh
 | `-addr` | `:8080` | 监听地址；只想让 nginx 反代就写 `127.0.0.1:8080` |
 | `-data` | `./data` | 数据目录 |
 | `-max-body` | `8388608` | 单请求体上限 |
+| `-traffic-days` | `7` | 流量明细保留天数（含今天）；累计总量不受它影响，永不清洗 |
 
 systemd：见 `rekosync.service`。
 

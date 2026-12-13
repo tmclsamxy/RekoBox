@@ -195,6 +195,20 @@ func (s *NodeStore) ListAll() []Node {
 	return out
 }
 
+// Lookup 返回单个节点的副本（含禁用项）。
+// 流量上报/统计展示用它兜底节点名：客户端只报 id 时也能显示人看得懂的名字。
+func (s *NodeStore) Lookup(id string) (Node, bool) {
+	if id == "" {
+		return Node{}, false
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if n := s.findLocked(id); n != nil {
+		return *n, true
+	}
+	return Node{}, false
+}
+
 // ---- 写 ----
 
 type linkReject struct {

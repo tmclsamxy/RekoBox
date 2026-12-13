@@ -19,7 +19,7 @@ Rekobox/
 
 | 平台 | 目录 | 当前状态 |
 |---|---|---|
-| **Android** | `RekoboxForAndroid/` | v1.0.1 已发布；`io.rekobox`，4 个 split ABI；改名基于 NekoBox |
+| **Android** | `RekoboxForAndroid/` | v1.0.8 支持向 rekosync 上报云端节点流量；`io.rekobox`，4 个 split ABI |
 | **Windows** | `RekoboxForWindows/` | nekoray 4.0.1 移植：Qt6.7 + MinGW 构建通过，与 Android 共用 sing-box 内核（含 VLESS Encryption / Vision），已实机运行 |
 | **macOS** | `RekoboxForMac/` | Apple Silicon / arm64，**mac-v1.0.17 已发布**（M2 / macOS 15.7.5 实机验证）：TUN、DNS 接管、免二次提权、深色主题跟随系统、开机自启（SMAppService）、崩溃根因已修；点红叉收进菜单栏并隐藏 Dock 图标，⌘Q 正常退出。ad-hoc 签名，首次打开需右键→打开。方案 [`docs/06-macos-port.md`](docs/06-macos-port.md)，交接 [`RekoboxForMac/docs/HANDOFF.md`](RekoboxForMac/docs/HANDOFF.md)，效果图在 `RekoboxForMac/mockups/`。源码复用 `RekoboxForWindows/`（CMake 按平台分支，不复制副本） |
 
@@ -29,7 +29,7 @@ Rekobox/
 
 | 平台 | 版本 | 产物 | 链接 |
 |---|---|---|---|
-| Android | v1.0.6 | 4 个 split APK | [releases/tag/v1.0.6](https://github.com/tmclsamxy/RekoBox/releases/tag/v1.0.6) |
+| Android | v1.0.8 | 4 个 split APK + `SHA256SUMS` | [releases/tag/v1.0.8](https://github.com/tmclsamxy/RekoBox/releases/tag/v1.0.8) |
 | macOS | mac-v1.0.17 | `Rekobox-1.0.17-mac-arm64.dmg` + `.zip`（Apple Silicon） | [releases/tag/mac-v1.0.17](https://github.com/tmclsamxy/RekoBox/releases/tag/mac-v1.0.17) |
 | Windows | win-v1.0.20 | `Rekobox-1.0.20-windows-x64-qt.zip`（含内核 / 运行库 / OpenSSL / 分流数据，解压即用） | [releases/tag/win-v1.0.20](https://github.com/tmclsamxy/RekoBox/releases/tag/win-v1.0.20) |
 | 服务端 | server-v2.2.0 | `rekosync` 单文件二进制（linux amd64/arm64/arm、windows amd64、darwin amd64/arm64）+ `SHA256SUMS` | [releases/tag/server-v2.2.0](https://github.com/tmclsamxy/RekoBox/releases/tag/server-v2.2.0) |

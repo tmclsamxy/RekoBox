@@ -31,7 +31,7 @@ Rekobox/
 |---|---|---|---|
 | Android | v1.0.6 | 4 个 split APK | [releases/tag/v1.0.6](https://github.com/tmclsamxy/RekoBox/releases/tag/v1.0.6) |
 | macOS | mac-v1.0.17 | `Rekobox-1.0.17-mac-arm64.dmg` + `.zip`（Apple Silicon） | [releases/tag/mac-v1.0.17](https://github.com/tmclsamxy/RekoBox/releases/tag/mac-v1.0.17) |
-| Windows | win-v1.0.19 | `Rekobox-1.0.19-windows-x64-qt.zip`（含内核 + VC++ 运行库，解压即用） | [releases/tag/win-v1.0.19](https://github.com/tmclsamxy/RekoBox/releases/tag/win-v1.0.19) |
+| Windows | win-v1.0.20 | `Rekobox-1.0.20-windows-x64-qt.zip`（含内核 / 运行库 / OpenSSL / 分流数据，解压即用） | [releases/tag/win-v1.0.20](https://github.com/tmclsamxy/RekoBox/releases/tag/win-v1.0.20) |
 | 服务端 | server-v2.2.0 | `rekosync` 单文件二进制（linux amd64/arm64/arm、windows amd64、darwin amd64/arm64）+ `SHA256SUMS` | [releases/tag/server-v2.2.0](https://github.com/tmclsamxy/RekoBox/releases/tag/server-v2.2.0) |
 
 ## 架构差异（为什么不是一套代码编译两次）

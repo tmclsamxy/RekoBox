@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # ==============================================================================
-# RekoBox 服务端（rekosync）部署工具  v2.1.0
+# RekoBox 服务端（rekosync）部署工具  v2.2.0
 #
 #   一键执行（服务器上，任意目录）：
 #     curl -fsSL https://raw.githubusercontent.com/tmclsamxy/RekoBox/main/RekoboxForWindows/server/deploy.sh | sudo bash
@@ -10,19 +10,22 @@
 #   交互菜单：1 安装 / 2 更新 / 3 清理卸载 / 0 退出
 #   也可直接指定动作（脚本化 / 远程部署）：
 #     bash deploy.sh --install -y --port 9000 --account root
-#     bash deploy.sh --update
+#     bash deploy.sh --update                    # 源码更新 + 重编（需要 Go）
+#     bash deploy.sh --update --release           # 直接拉 GitHub 上发布的预编译二进制（不需要 Go）
 #     bash deploy.sh --uninstall -y
 #
-#   在仓库目录里运行（脚本旁有 main.go）→ 直接用本地源码；
+#   在仓库目录里运行（脚本旁有 main.go）→ 用本地源码，并先 `git fetch` 刷新到最新；
 #   在别处运行 → 自动 git clone（失败再下载源码包）到 /opt/rekobox-src。
+#   两条路都会在最后核对版本，版本没变会明确提示原因（v2.2.0 起）。
 #
 # 支持：Ubuntu/Debian、CentOS/RHEL/Rocky/Alma、Alpine；x86_64 / arm64
 # 需要：root（非 root 会自动 sudo）、能访问外网（可用 GOPROXY / REPO_URL 换源）
 # ==============================================================================
 set -Eeuo pipefail
 
-TOOL_VERSION="2.1.0"
+TOOL_VERSION="2.2.0"
 SELF_URL="${SELF_URL:-https://raw.githubusercontent.com/tmclsamxy/RekoBox/main/RekoboxForWindows/server/deploy.sh}"
+REPO_SLUG="${REPO_SLUG:-tmclsamxy/RekoBox}"   # 预编译二进制所在仓库（owner/repo）
 SELF="${BASH_SOURCE[0]:-}"
 ORIG_ARGS=("$@")
 
@@ -71,6 +74,12 @@ KEEP_DATA=0
 FORCE=0
 GEN_PASS=0
 BUILT_TMP=0
+USE_RELEASE=0        # --release：装/更新用 GitHub 上发布的预编译二进制，不编译
+RELEASE_TAG=""       # 可指定 server-v2.2.0 / v2.2.0 / 2.2.0，空=最新
+NO_PULL=0            # --no-pull：本地源码目录不做 git fetch
+BRANCH_SET=0
+REPO_SET=0
+SRC_SET=0
 
 usage() {
   cat <<'EOF'
@@ -95,17 +104,28 @@ usage() {
       --firewall           自动放行防火墙端口
       --no-firewall        不动防火墙
 
+程序来源（三选一，默认源码编译）
+      --release [TAG]      用 GitHub Release 里的预编译二进制（不需要 Go）
+                           TAG 可写 server-v2.2.0 / v2.2.0 / 2.2.0，省略=最新
+      --binary PATH         直接安装现成的 Linux 二进制（跳过依赖、源码与编译）
+      --src DIR             直接用本地源码目录（安装时记进 install.conf，更新复用）
+
 通用
       -y, --yes            不交互，全部用默认值 / 直接执行（适合脚本化）
       --force              安装时允许覆盖已存在的安装
       --keep-data          卸载时先把数据打包备份到 /var/backups
       --branch REF         拉源码用的分支/标签，默认 main
       --repo URL           源码仓库地址（内网镜像或 fork 时用）
-      --src DIR            直接用本地源码目录，不 clone
-      --binary PATH        直接安装现成的 Linux 二进制（跳过依赖、源码与编译）
+      --no-pull            用本地源码目录时不做 git fetch（自己改过源码时用）
       --skip-deps          不装系统依赖（已装好 go 时用）
 
+更新（--update）
+      默认「刷新源码 + 重新编译」；源码刷新失败或版本没变化时脚本会明确告警。
+      不想装 Go / 想最快更新：bash deploy.sh --update --release
+
 环境变量: REPO_URL / SELF_URL / GOPROXY / GO_VERSION
+          RELEASE_URL_BASE  预编译二进制镜像前缀（默认 https://github.com/<owner>/<repo>/releases/download）
+          HTTPS_PROXY      给脚本里的 curl 走代理（国内拉 release 常用）
 EOF
 }
 
@@ -125,10 +145,18 @@ while [ $# -gt 0 ]; do
     --password) PASSWORD="${2:?缺参数}"; PASSWORD_SET=1; shift ;;
     --no-account) CREATE_ACCOUNT=0 ;;
     --reset-password) RESET_PASSWORD=1 ;;
-    --branch) BRANCH="${2:?缺参数}"; shift ;;
-    --repo) REPO_URL="${2:?缺参数}"; shift ;;
-    --src) SRC_DIR="${2:?缺参数}"; shift ;;
+    --branch) BRANCH="${2:?缺参数}"; BRANCH_SET=1; shift ;;
+    --repo) REPO_URL="${2:?缺参数}"; REPO_SET=1; shift ;;
+    --src) SRC_DIR="${2:?缺参数}"; SRC_SET=1; shift ;;
     --binary) BINARY="${2:?缺参数}"; shift ;;
+    --release)
+      USE_RELEASE=1
+      # 可选值：只有下一个参数不是 - 开头才当成 tag
+      if [ $# -ge 2 ] && [ "${2#-}" = "$2" ] && [ -n "${2:-}" ]; then
+        RELEASE_TAG="$2"; shift
+      fi ;;
+    --release=*) USE_RELEASE=1; RELEASE_TAG="${1#*=}" ;;
+    --no-pull) NO_PULL=1 ;;
     --skip-deps) SKIP_DEPS=1 ;;
     --firewall) WITH_FIREWALL=1 ;;
     --no-firewall) WITH_FIREWALL=0 ;;
@@ -233,6 +261,12 @@ load_conf() {
   INSTALL_DIR="${CONF_DIR:-$INSTALL_DIR}"
   SERVICE_PORT="${CONF_PORT:-$SERVICE_PORT}"
   ACCOUNT="${CONF_ACCOUNT:-$ACCOUNT}"
+  # 更新时复用上次的源码来源；命令行显式给的（*_SET=1）优先
+  if [ "$BRANCH_SET" = 0 ] && [ -n "${CONF_BRANCH:-}" ]; then BRANCH="$CONF_BRANCH"; fi
+  if [ "$REPO_SET" = 0 ] && [ -n "${CONF_REPO:-}" ]; then REPO_URL="$CONF_REPO"; fi
+  if [ "$SRC_SET" = 0 ] && [ -n "${CONF_SRC_DIR:-}" ] && [ -f "${CONF_SRC_DIR}/main.go" ]; then
+    SRC_DIR="$CONF_SRC_DIR"
+  fi
   if [ -n "${CONF_LISTEN:-}" ]; then
     LISTEN="$CONF_LISTEN"
     LISTEN_SET=1
@@ -359,6 +393,38 @@ download_source_tar() {
   rm -f "$TARBALL"
 }
 
+# 本地源码目录就地刷新：是 git 工作树就先 fetch 再看是否前进。
+# 不 pull/merge（脏树会冲突），只用 FETCH_HEAD 快进；失败就告警继续，
+# 版本是否真的变了由 do_update 末尾统一核对。
+refresh_local_source() {
+  local d="$1" before after
+  if [ "$NO_PULL" = 1 ]; then
+    note "按要求 --no-pull：不刷新本地源码"
+    return 0
+  fi
+  if ! git -C "$d" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+    note "不是 git 工作树：按现有文件编译（想换代码请 --src 或 --binary）"
+    return 0
+  fi
+  if ! command -v git >/dev/null 2>&1; then
+    warn "没有 git，无法刷新本地源码；版本可能不变"
+    return 0
+  fi
+  before="$(git -C "$d" rev-parse --short HEAD 2>/dev/null || echo '?')"
+  if git -C "$d" fetch --depth 1 -q origin "$BRANCH" 2>/dev/null \
+    && git -C "$d" checkout -q FETCH_HEAD 2>/dev/null; then
+    after="$(git -C "$d" rev-parse --short HEAD 2>/dev/null || echo '?')"
+    if [ "$before" = "$after" ]; then
+      note "本地源码已是最新（$after）"
+    else
+      note "本地源码已更新：$before → $after"
+    fi
+  else
+    warn "本地源码刷新失败（有未提交改动或网络问题），按现有文件编译"
+    note "确实要跳过刷新：加 --no-pull；想直接用发布好的二进制：--release"
+  fi
+}
+
 fetch_source() {
   step "获取源码"
   if [ -n "$BINARY" ]; then
@@ -372,6 +438,7 @@ fetch_source() {
     if [ -f "$d/main.go" ] && [ -f "$d/go.mod" ]; then
       SRC_DIR="$d"
       note "使用当前目录源码：$SRC_DIR"
+      refresh_local_source "$SRC_DIR"
     fi
   fi
 
@@ -426,6 +493,94 @@ build_binary() {
   fi
   [ -s "$BIN_TMP" ] || die "编译产物为空"
   note "产物大小：$(du -h "$BIN_TMP" | cut -f1)"
+}
+
+# ---------- 预编译二进制（--release）----------
+# 直接从 GitHub Release 拿 rekosync-<ver>-linux-<arch>，顺带核对 SHA256SUMS。
+# 这样「更新」不再依赖 Go 与源码，弱网/无 Go 的机器也能一键升级。
+
+latest_server_tag() {
+  local json tag
+  json="$(curl -fsSL --connect-timeout 10 --retry 2 \
+    "https://api.github.com/repos/${REPO_SLUG}/releases?per_page=40" 2>/dev/null)" || return 1
+  [ -n "$json" ] || return 1
+  # 只认 server-v* 的 tag（其它 tag 是 Windows/macOS/Android 的 release）
+  tag="$(printf '%s' "$json" \
+    | grep -oE '"tag_name"[[:space:]]*:[[:space:]]*"server-v[0-9][^"]*"' \
+    | sed -E 's/.*"(server-v[0-9][^"]*)".*/\1/' | head -1)"
+  [ -n "$tag" ] || return 1
+  printf '%s' "$tag"
+}
+
+# 归一化 --release 的写法：2.2.0 / v2.2.0 / server-v2.2.0 都认
+normalize_release_tag() {
+  case "${1:-}" in
+    "") printf '' ;;
+    server-v*) printf '%s' "$1" ;;
+    v*) printf 'server-%s' "$1" ;;
+    [0-9]*) printf 'server-v%s' "$1" ;;
+    *) printf 'BAD' ;;
+  esac
+}
+
+verify_sha256() { # verify_sha256 <文件> <SHA256SUMS> <资产名>
+  local f="$1" sums="$2" name="$3" want got
+  [ -s "$sums" ] || return 0
+  # 兼容 "hash  file" 与 "hash *file" 两种写法
+  want="$(awk -v n="$name" '$2==n || $2=="*"n {print $1; exit}' "$sums")"
+  [ -n "$want" ] || return 0
+  if command -v sha256sum >/dev/null 2>&1; then
+    got="$(sha256sum "$f" | awk '{print $1}')"
+  elif command -v shasum >/dev/null 2>&1; then
+    got="$(shasum -a 256 "$f" | awk '{print $1}')"
+  else
+    warn "系统没有 sha256sum/shasum，跳过校验"
+    return 0
+  fi
+  if [ "$got" != "$want" ]; then
+    die "校验和不匹配：$name（期望 ${want}，实际 ${got}）"
+  fi
+  note "校验和匹配：$(printf '%s' "$got" | cut -c1-16)…"
+}
+
+download_release_binary() {
+  step "下载预编译二进制"
+  command -v curl >/dev/null 2>&1 || die "缺少 curl，无法下载 release"
+  local tag ver asset base url tmp sums
+  tag="$(normalize_release_tag "$RELEASE_TAG")"
+  if [ "$tag" = "BAD" ]; then
+    die "无法识别的 --release 版本：$RELEASE_TAG（写 server-v2.2.0 / v2.2.0 / 2.2.0）"
+  fi
+  if [ -z "$tag" ]; then
+    note "查询最新 server release…"
+    tag="$(latest_server_tag)" || die "查询 release 失败（网络受限？可写死：--release server-v2.2.0）"
+  fi
+  ver="${tag#server-v}"
+  asset="rekosync-${ver}-linux-${GO_ARCH}"
+  # 默认走 github；国内机器可设 RELEASE_URL_BASE 指向镜像（末尾不要带 /）
+  base="${RELEASE_URL_BASE:-https://github.com/${REPO_SLUG}/releases/download}/${tag}"
+  url="${base}/${asset}"
+  tmp="/tmp/rekosync.release.$$"
+  note "Release：${tag}    资产：${asset}"
+  if ! curl -fL --connect-timeout 10 --retry 2 -o "$tmp" "$url" 2>/dev/null; then
+    rm -f "$tmp"
+    die "下载失败：$url
+    该 release 可能没有 linux-${GO_ARCH} 资产；国内网络可试：
+      HTTPS_PROXY=http://127.0.0.1:7890 bash deploy.sh --update --release
+    或指定镜像（末尾不带 /）：
+      RELEASE_URL_BASE=https://你的镜像/${REPO_SLUG}/releases/download bash deploy.sh --update --release"
+  fi
+  [ -s "$tmp" ] || die "下载产物为空：$url"
+  note "大小：$(du -h "$tmp" | cut -f1)"
+  sums="/tmp/rekosync.sums.$$"
+  if curl -fsSL --connect-timeout 10 --retry 2 -o "$sums" "${base}/SHA256SUMS" 2>/dev/null; then
+    verify_sha256 "$tmp" "$sums" "$asset"
+  else
+    warn "该 release 没有 SHA256SUMS，跳过校验"
+  fi
+  rm -f "$sums"
+  BINARY="$tmp"
+  BUILT_TMP=1   # 临时下载的，装完要清理
 }
 
 # ---------- 服务 ----------
@@ -491,6 +646,10 @@ install_binary() {
 }
 
 write_conf() {
+  # 只在命令行显式给了 --src 时才记住源码目录；克隆来的目录交给 fetch_source 自己判断，
+  # 否则更新时会把 /opt/rekobox-src 里的子目录当成本地源码、跳过刷新
+  local src_conf=""
+  if [ "$SRC_SET" = 1 ] && [ -n "$SRC_DIR" ]; then src_conf="$SRC_DIR"; fi
   cat > "$INSTALL_DIR/install.conf" <<CONF
 # 由 deploy.sh 生成（更新/卸载时读取），删除本文件不影响服务运行
 CONF_TOOL_VERSION=${TOOL_VERSION}
@@ -498,6 +657,9 @@ CONF_PORT=${SERVICE_PORT}
 CONF_LISTEN=${LISTEN}
 CONF_DIR=${INSTALL_DIR}
 CONF_ACCOUNT=${ACCOUNT}
+CONF_BRANCH=${BRANCH}
+CONF_REPO=${REPO_URL}
+CONF_SRC_DIR=${src_conf}
 CONF_INSTALLED_AT=$(date -u +%Y-%m-%dT%H:%M:%SZ)
 CONF
   chmod 600 "$INSTALL_DIR/install.conf" 2>/dev/null || true
@@ -620,6 +782,11 @@ do_install() {
   note "系统：$OS_NAME ($ARCH_RAW)"
   note "安装目录：$INSTALL_DIR    监听：$LISTEN"
 
+  # 0 程序来源：--release 先下好二进制，后面的依赖/Go/源码步骤会自动跳过
+  if [ "$USE_RELEASE" = 1 ] && [ -z "$BINARY" ]; then
+    download_release_binary
+  fi
+
   # 1 依赖
   step "1/6 系统依赖"
   if [ -n "$BINARY" ]; then note "安装现成二进制，跳过"
@@ -741,6 +908,11 @@ do_update() {
   note "安装目录：$INSTALL_DIR    监听：$LISTEN"
   note "当前版本：${old_ver:-未知}"
 
+  # 程序来源：--release 直接下发布的二进制，不再动源码与 Go
+  if [ "$USE_RELEASE" = 1 ] && [ -z "$BINARY" ]; then
+    download_release_binary
+  fi
+
   if [ -z "$BINARY" ]; then
     if [ "$SKIP_DEPS" = 0 ]; then ensure_basics; fi
     if ! go_ok; then
@@ -780,10 +952,20 @@ do_update() {
   note "systemd 状态：active"
   health_check "$SERVICE_PORT" || true
 
+  local new_ver
+  new_ver="$(installed_version)"
+  # 版本没变不等于"更新失败"（可能本来就没新提交），但必须说清楚，
+  # 否则回到 2.1 的脚本会出现"更新完了还是旧版本、也看不出原因"
+  if [ -n "$old_ver" ] && [ -n "$new_ver" ] && [ "$old_ver" = "$new_ver" ]; then
+    warn "版本没有变化：$new_ver"
+    note "常见原因：源码没刷新（网络/分支/本地有未提交改动）、或 --binary 指向的仍是旧文件"
+    note "确认想装最新发布版：bash deploy.sh --update --release"
+  fi
+
   cat <<EOF
 
 ──────────────── 更新完成 ────────────────
-  版本      ${old_ver:-未知} → $(installed_version)
+  版本      ${old_ver:-未知} → ${new_ver:-未知}
   服务      systemctl status rekosync --no-pager
   数据      未改动（$INSTALL_DIR/data），账号与节点池保留
   回滚      旧二进制留在 $INSTALL_DIR/rekosync.prev

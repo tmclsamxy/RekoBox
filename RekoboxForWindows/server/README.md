@@ -105,7 +105,15 @@ sudo bash <(curl -fsSL https://raw.githubusercontent.com/tmclsamxy/RekoBox/main/
 | 收尾 | 放行防火墙、`/api/v1/health` 自检、打印控制台与客户端地址 |
 
 **更新 / 卸载**：再跑一次同一条命令（或 `bash deploy.sh`），菜单里选 2 / 3。
-更新会拉最新源码重编译、保留 `data/`（账号与节点池），新版本起不来会自动回滚到 `rekosync.prev`。
+更新有两条路：
+
+| 方式 | 命令 | 说明 |
+|---|---|---|
+| 源码重编 | `bash deploy.sh --update` | 拉最新源码 + `go build`，需要 Go；本地源码目录会先 `git fetch` 刷新 |
+| 直接用发布版 | `bash deploy.sh --update --release` | 从 GitHub Release 下 `rekosync-<版本>-linux-<架构>` 并核对 `SHA256SUMS`，**不需要 Go**，几秒完事 |
+
+两条路都会保留 `data/`（账号与节点池），新版本起不来会自动回滚到 `rekosync.prev`；
+**版本没有变化时脚本会明确告警**并给出原因（源码没刷新 / 二进制还是旧的），不会让你误以为更新成功。
 卸载会删除服务、程序、数据、源码缓存、系统用户与防火墙规则，并做残留校验，删干净后可立即重装。
 
 ### 常用参数（脚本化 / 远程部署）
@@ -113,7 +121,9 @@ sudo bash <(curl -fsSL https://raw.githubusercontent.com/tmclsamxy/RekoBox/main/
 ```bash
 bash deploy.sh -y                                  # 全默认，不交互安装
 bash deploy.sh --install --port 9000 --account root # 指定端口与管理员账号
-bash deploy.sh --update                            # 更新（自动定位安装目录）
+bash deploy.sh --update                            # 更新：刷新源码 + 重编（需要 Go）
+bash deploy.sh --update --release                  # 更新：直接装 GitHub 上发布的二进制（不需要 Go）
+bash deploy.sh --update --release server-v2.2.0    # 指定版本（也认 v2.2.0 / 2.2.0）
 bash deploy.sh --uninstall -y                      # 完全卸载（不确认）
 bash deploy.sh --uninstall --keep-data             # 先把数据打包到 /var/backups 再卸载
 bash deploy.sh --uninstall                         # 交互确认，需输入 uninstall
@@ -122,17 +132,31 @@ bash deploy.sh --account bob --reset-password      # 给已有账号重设口令
 bash deploy.sh --src /root/Rekobox/RekoboxForWindows/server  # 指定源码目录
 bash deploy.sh --binary ./rekosync                 # 直接装现成二进制，跳过编译
 bash deploy.sh --skip-deps                         # 不装系统依赖（已备好 go 时）
+bash deploy.sh --no-pull                           # 本地源码改过、不想被 fetch 覆盖时
 ```
+
+国内拉 release 不顺畅时：
+
+```bash
+HTTPS_PROXY=http://127.0.0.1:7890 bash deploy.sh --update --release
+# 或自建镜像（前缀末尾不要带 /）
+RELEASE_URL_BASE=https://你的镜像/tmclsamxy/RekoBox/releases/download bash deploy.sh --update --release
+```
+
+> 更新时安装目录、端口、账号、防火墙都按 `install.conf` / systemd unit 还原，不用重复指定；
+> 只有显式传 `--listen` 才会改写监听地址。
 
 ### 方式 B：在开发机远程部署（Windows / macOS）
 
 ```bash
 cd RekoboxForWindows/server
-bash deploy-remote.sh
+bash deploy-remote.sh              # 首次安装
+bash deploy-remote.sh --update     # 更新已有安装（账号/数据/防火墙都不动）
 ```
 
 本机有 Go → 交叉编译后只上传二进制（服务器不需要 Go、不需要外网）；
-本机没 Go → 上传 `deploy.sh` 交给服务器自行安装与编译。
+本机没 Go → 安装时上传 `deploy.sh` 交给服务器自行编译，**更新时则让服务器直接拉 GitHub Release**
+（比在服务器装 Go 再编译快得多）。
 
 口令通过 stdin 传给服务器，不出现在命令行与 `ps` 里。
 

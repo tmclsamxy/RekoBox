@@ -32,6 +32,9 @@ usage() {
 用法: bash deploy-remote.sh [选项]
 
   -h, --help            显示帮助
+      --update          更新服务器上已有的安装（不动账号/数据/防火墙）
+                        更新时服务器会优先用本机交叉编译的二进制，
+                        本机没有 Go 则让服务器直接拉 GitHub Release 的预编译二进制
       --no-build        不在本机编译，直接用现有 dist/ 里的二进制
       --force-remote-build  忽略本机二进制，让服务器自己装 Go + 编译
       --arch ARCH       目标架构，默认 amd64（服务器是 arm 就写 arm64）
@@ -57,15 +60,20 @@ TARGET_ARCH="amd64"
 DO_BUILD=1
 FORCE_REMOTE=0
 PORT_SET=0
+ACTION="install"
+LISTEN_SET=0
+GEN_PASS=0
 
 while [ $# -gt 0 ]; do
   case "$1" in
     -h|--help) usage; exit 0 ;;
+    --update) ACTION=update ;;
+    --install) ACTION=install ;;
     --no-build) DO_BUILD=0 ;;
     --force-remote-build) FORCE_REMOTE=1 ;;
     --arch) TARGET_ARCH="${2:?缺参数}"; shift ;;
     --port) SERVICE_PORT="${2:?缺参数}"; PORT_SET=1; shift ;;
-    --listen) LISTEN="${2:?缺参数}"; shift ;;
+    --listen) LISTEN="${2:?缺参数}"; LISTEN_SET=1; shift ;;
     *) die "未知参数：$1（-h 看帮助）" ;;
   esac
   shift
@@ -96,8 +104,12 @@ ask_yn() {
 }
 
 echo
-say "RekoBox 节点同步服务 · 远程部署"
-note "本机交叉编译（有 Go 时）→ 上传 → 服务器安装，或由服务器自行编译"
+say "RekoBox 节点同步服务 · 远程$([ "$ACTION" = "update" ] && echo 更新 || echo 部署)"
+if [ "$ACTION" = "update" ]; then
+  note "更新模式：账号/节点池/防火墙都不动，只换程序并重启"
+else
+  note "本机交叉编译（有 Go 时）→ 上传 → 服务器安装，或由服务器自行编译"
+fi
 
 echo
 say "服务器"
@@ -107,32 +119,43 @@ ask "SSH 端口" "22" PORT
 ask "SSH 私钥（留空用默认密钥/ssh-agent）" "" SSH_KEY
 
 echo
-say "安装参数"
-ask "安装目录" "$REMOTE_DIR" REMOTE_DIR
-if [ -z "$LISTEN" ]; then
-  ask "服务端口（1-65535）" "$SERVICE_PORT" SERVICE_PORT
-  case "$SERVICE_PORT" in ''|*[!0-9]*) die "端口不合法：$SERVICE_PORT（应为 1-65535 的整数）" ;; esac
-  if [ "$SERVICE_PORT" -lt 1 ] || [ "$SERVICE_PORT" -gt 65535 ]; then
-    die "端口要在 1-65535 之间：$SERVICE_PORT"
+if [ "$ACTION" = "update" ]; then
+  say "更新参数"
+  ask "安装目录" "$REMOTE_DIR" REMOTE_DIR
+  if [ "$LISTEN_SET" = 1 ] || [ "$PORT_SET" = 1 ]; then
+    if [ -z "$LISTEN" ]; then LISTEN=":$SERVICE_PORT"; fi
+    note "监听地址（会写进 unit）：$LISTEN"
+  else
+    note "监听地址：沿用服务器上现有的配置（不改）"
   fi
-  LISTEN=":$SERVICE_PORT"
 else
-  note "监听地址（来自参数/环境变量）：$LISTEN"
-fi
-ask "同步账号名（输入 - 跳过建号）" "alice" ACCOUNT
-if [ "$ACCOUNT" = "-" ]; then ACCOUNT=""; fi
+  say "安装参数"
+  ask "安装目录" "$REMOTE_DIR" REMOTE_DIR
+  if [ -z "$LISTEN" ]; then
+    ask "服务端口（1-65535）" "$SERVICE_PORT" SERVICE_PORT
+    case "$SERVICE_PORT" in ''|*[!0-9]*) die "端口不合法：$SERVICE_PORT（应为 1-65535 的整数）" ;; esac
+    if [ "$SERVICE_PORT" -lt 1 ] || [ "$SERVICE_PORT" -gt 65535 ]; then
+      die "端口要在 1-65535 之间：$SERVICE_PORT"
+    fi
+    LISTEN=":$SERVICE_PORT"
+  else
+    note "监听地址（来自参数/环境变量）：$LISTEN"
+  fi
+  ask "同步账号名（输入 - 跳过建号）" "alice" ACCOUNT
+  if [ "$ACCOUNT" = "-" ]; then ACCOUNT=""; fi
 
-GEN_PASS=0
-if [ -n "$ACCOUNT" ] && [ -z "$PASSWORD" ] && have_tty; then
-  read -r -s -p "账号口令（至少 6 位，直接回车自动生成）: " PASSWORD || true
-  echo
-fi
-if [ -n "$ACCOUNT" ] && [ -z "$PASSWORD" ]; then
-  PASSWORD="$(LC_ALL=C tr -dc 'A-Za-z2-9' </dev/urandom | head -c 20)"; GEN_PASS=1
-fi
-if [ -n "$ACCOUNT" ] && [ "${#PASSWORD}" -lt 6 ]; then die "口令至少 6 位"; fi
+  GEN_PASS=0
+  if [ -n "$ACCOUNT" ] && [ -z "$PASSWORD" ] && have_tty; then
+    read -r -s -p "账号口令（至少 6 位，直接回车自动生成）: " PASSWORD || true
+    echo
+  fi
+  if [ -n "$ACCOUNT" ] && [ -z "$PASSWORD" ]; then
+    PASSWORD="$(LC_ALL=C tr -dc 'A-Za-z2-9' </dev/urandom | head -c 20)"; GEN_PASS=1
+  fi
+  if [ -n "$ACCOUNT" ] && [ "${#PASSWORD}" -lt 6 ]; then die "口令至少 6 位"; fi
 
-ask_yn "放行服务器防火墙端口" "y" OPEN_FW
+  ask_yn "放行服务器防火墙端口" "y" OPEN_FW
+fi
 
 # ---------- 本地二进制 ----------
 BIN=""
@@ -153,20 +176,36 @@ if [ -n "$BIN" ]; then
   MODE="binary"
   note "将上传预编译二进制：$BIN（$(du -h "$BIN" | cut -f1)）"
   note "服务器无需 Go、无需外网"
+elif [ "$ACTION" = "update" ]; then
+  # 更新且本机没二进制：让服务器直接拉 release，比"服务器端装 Go 再编译"快得多
+  MODE="release"
+  note "将让服务器从 GitHub Release 拉预编译二进制（服务器需要能访问外网）"
+  note "走不通可换：HTTPS_PROXY=… 或用 --force-remote-build / --binary"
 else
   MODE="bootstrap"
   note "将上传安装脚本，由服务器自行安装 Go + 拉源码 + 编译"
   note "（服务器需要能访问外网；墙内可用 GOPROXY=goproxy.cn）"
 fi
 
+if [ "$ACTION" = "update" ]; then
+  # 更新时监听地址默认沿用服务器现有配置
+  LISTEN_SHOW="${LISTEN:-（沿用现有配置）}"
+  ACCOUNT_SHOW="（不改动）"
+else
+  LISTEN_SHOW="$LISTEN"
+  ACCOUNT_SHOW="${ACCOUNT:-（跳过）}"
+fi
+
 cat <<EOF
 
 ──────────── 即将执行 ────────────
+  动作        $([ "$ACTION" = "update" ] && echo 更新 || echo 安装)
   目标        $SSH_USER@$HOST:$PORT
   安装目录    $REMOTE_DIR
-  监听        $LISTEN
-  同步账号    ${ACCOUNT:-（跳过）}
-  安装方式    $([ "$MODE" = "binary" ] && echo "上传预编译二进制" || echo "服务器端编译")
+  监听        $LISTEN_SHOW
+  同步账号    $ACCOUNT_SHOW
+  程序来源    $([ "$MODE" = "binary" ] && echo "上传预编译二进制" \
+                || { [ "$MODE" = "release" ] && echo "服务器拉 GitHub Release" || echo "服务器端编译"; })
 ----------------------------------
 EOF
 ask_yn "确认开始" "y" CONFIRM
@@ -195,9 +234,16 @@ REMOTE_SCRIPT="/tmp/rekosync-install.$$"
 say "上传安装脚本"
 "${SCP[@]}" deploy.sh "$SSH_USER@$HOST:$REMOTE_SCRIPT" || die "上传 deploy.sh 失败"
 
-REMOTE_ARGS=(-y --listen "$LISTEN" --dir "$REMOTE_DIR")
-if [ -n "$ACCOUNT" ]; then REMOTE_ARGS+=(--account "$ACCOUNT" --password -); else REMOTE_ARGS+=(--no-account); fi
-if [ "$OPEN_FW" = "y" ]; then REMOTE_ARGS+=(--firewall); else REMOTE_ARGS+=(--no-firewall); fi
+if [ "$ACTION" = "update" ]; then
+  # 更新：只传目录；监听没显式给就沿用服务器现有配置
+  REMOTE_ARGS=(--update -y --dir "$REMOTE_DIR")
+  if [ -n "$LISTEN" ]; then REMOTE_ARGS+=(--listen "$LISTEN"); fi
+  if [ "$MODE" = "release" ]; then REMOTE_ARGS+=(--release); fi
+else
+  REMOTE_ARGS=(-y --install --listen "$LISTEN" --dir "$REMOTE_DIR")
+  if [ -n "$ACCOUNT" ]; then REMOTE_ARGS+=(--account "$ACCOUNT" --password -); else REMOTE_ARGS+=(--no-account); fi
+  if [ "$OPEN_FW" = "y" ]; then REMOTE_ARGS+=(--firewall); else REMOTE_ARGS+=(--no-firewall); fi
+fi
 
 if [ "$MODE" = "binary" ]; then
   REMOTE_BIN="/tmp/rekosync.bin.$$"
@@ -207,9 +253,9 @@ if [ "$MODE" = "binary" ]; then
 fi
 
 # 口令通过 stdin 传给 --password -，不出现在命令行/ps 里
-say "开始安装（日志实时输出）"
+say "开始$([ "$ACTION" = "update" ] && echo 更新 || echo 安装)（日志实时输出）"
 set +e
-if [ -n "$ACCOUNT" ]; then
+if [ -n "$ACCOUNT" ] && [ "$ACTION" != "update" ]; then
   printf '%s\n' "$PASSWORD" | "${SSH[@]}" "$SSH_USER@$HOST" "$PRIV bash $REMOTE_SCRIPT ${REMOTE_ARGS[*]}"
 else
   "${SSH[@]}" "$SSH_USER@$HOST" "$PRIV bash $REMOTE_SCRIPT ${REMOTE_ARGS[*]}" </dev/null
@@ -227,6 +273,6 @@ echo
 say "完成"
 note "服务端：systemctl status rekosync --no-pager"
 note "日志：  journalctl -u rekosync -f"
-if [ -n "$ACCOUNT" ] && [ "$GEN_PASS" = 1 ]; then
+if [ -n "$ACCOUNT" ] && [ "${GEN_PASS:-0}" = 1 ]; then
   printf '  账号 %s  口令 %s%s%s（只显示这一次）\n' "$ACCOUNT" "$C_OK" "$PASSWORD" "$C_END"
 fi

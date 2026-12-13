@@ -356,6 +356,10 @@
             </intent-filter>
         </receiver>
 
+        <receiver
+            android:name=".sync.TrafficReportReceiver"
+            android:exported="false" />
+
         <service
             android:name="androidx.room.MultiInstanceInvalidationService"
             android:process=":bg" />

@@ -17,7 +17,12 @@ class TrafficUpdater(
         var lastUpdate: Long = 0,
         var ignore: Boolean = false,
         var hasTrafficDelta: Boolean = false,
-    )
+        var unrecordedRx: Long = 0,
+        var unrecordedTx: Long = 0,
+    ) {
+        val recordedRx: Long get() = rx - unrecordedRx
+        val recordedTx: Long get() = tx - unrecordedTx
+    }
 
     private fun updateOne(item: TrafficLooperData): TrafficLooperData {
         // last update
@@ -50,23 +55,23 @@ class TrafficUpdater(
         )
     }
 
-    fun updateAll() {
+    fun updateAll(recordProfileTraffic: Boolean) {
         val updated = mutableMapOf<String, TrafficLooperData>() // diffs
         items.forEach { item ->
             item.hasTrafficDelta = false
             if (item.ignore) return@forEach
-            val diff = updated[item.tag]
-            // query a tag only once
-            if (diff == null) {
-                val newDiff = updateOne(item)
-                updated[item.tag] = newDiff
-                item.hasTrafficDelta = newDiff.rx != 0L || newDiff.tx != 0L
-            } else {
+            val cached = updated[item.tag]
+            val diff = cached ?: updateOne(item).also { updated[item.tag] = it }
+            if (cached != null) {
                 item.rx += diff.rx
                 item.tx += diff.tx
                 item.rxRate = diff.rxRate
                 item.txRate = diff.txRate
-                item.hasTrafficDelta = diff.rx != 0L || diff.tx != 0L
+            }
+            item.hasTrafficDelta = diff.rx != 0L || diff.tx != 0L
+            if (!recordProfileTraffic) {
+                item.unrecordedRx += diff.rx
+                item.unrecordedTx += diff.tx
             }
         }
 //        Logs.d(JavaUtil.gson.toJson(items))

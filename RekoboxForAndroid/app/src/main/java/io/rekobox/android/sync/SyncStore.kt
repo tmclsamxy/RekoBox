@@ -6,6 +6,7 @@ import android.provider.Settings
 import io.rekobox.android.SagerNet
 import org.json.JSONObject
 import java.io.File
+import java.util.concurrent.ConcurrentHashMap
 
 /**
  * 订阅的本地状态。
@@ -27,22 +28,18 @@ object SyncStore {
     private val dir by lazy { File(SagerNet.application.filesDir, "sync").apply { mkdirs() } }
     private val nodesFile by lazy { File(dir, "nodes.json") }
 
-    var server: String
+    val server: String
         get() = prefs.getString("server", "") ?: ""
-        set(v) = prefs.edit().putString("server", v).apply()
 
-    var username: String
+    val username: String
         get() = prefs.getString("username", "") ?: ""
-        set(v) = prefs.edit().putString("username", v).apply()
 
-    var token: String
+    val token: String
         get() = prefs.getString("token", "") ?: ""
-        set(v) = prefs.edit().putString("token", v).apply()
 
     /** admin / user（服务端登录时返回） */
-    var role: String
+    val role: String
         get() = prefs.getString("role", "") ?: ""
-        set(v) = prefs.edit().putString("role", v).apply()
 
     /** 是否定时自动拉取节点 */
     var autoPull: Boolean
@@ -90,9 +87,30 @@ object SyncStore {
     data class NodeRef(val localId: Long, val hash: String)
 
     /** key = 服务端节点 id */
-    val nodes = HashMap<String, NodeRef>()
+    val nodes = ConcurrentHashMap<String, NodeRef>()
 
-    fun loggedIn(): Boolean = token.isNotEmpty() && server.isNotEmpty() && username.isNotEmpty()
+    data class Session(val server: String, val username: String, val token: String)
+
+    fun session(): Session? {
+        val values = prefs.all
+        val server = values["server"] as? String ?: return null
+        val username = values["username"] as? String ?: return null
+        val token = values["token"] as? String ?: return null
+        return Session(server, username, token).takeIf {
+            server.isNotEmpty() && username.isNotEmpty() && token.isNotEmpty()
+        }
+    }
+
+    fun setSession(session: Session, role: String) {
+        prefs.edit()
+            .putString("server", session.server)
+            .putString("username", session.username)
+            .putString("token", session.token)
+            .putString("role", role)
+            .apply()
+    }
+
+    fun loggedIn(): Boolean = session() != null
 
     fun isAdmin(): Boolean = role == "admin"
 
@@ -114,6 +132,7 @@ object SyncStore {
         }
     }
 
+    @Synchronized
     fun saveNodes() {
         try {
             dir.mkdirs()
@@ -134,8 +153,7 @@ object SyncStore {
     }
 
     fun clearSession() {
-        token = ""
-        role = ""
+        prefs.edit().remove("token").remove("role").apply()
         lastVersion = 0
         lastSyncAt = 0
         lastCount = 0

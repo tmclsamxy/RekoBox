@@ -1,5 +1,6 @@
 package io.rekobox.android.bg.proto
 
+import android.os.SystemClock
 import io.rekobox.android.aidl.SpeedDisplayData
 import io.rekobox.android.aidl.TrafficData
 import io.rekobox.android.aidl.TrafficDataBatch
@@ -10,6 +11,7 @@ import io.rekobox.android.database.ProfileManager
 import io.rekobox.android.fmt.TAG_BYPASS
 import io.rekobox.android.fmt.TAG_PROXY
 import io.rekobox.android.ktx.Logs
+import io.rekobox.android.sync.TrafficReportReceiver
 import kotlinx.coroutines.*
 import kotlinx.coroutines.sync.Mutex
 
@@ -20,6 +22,7 @@ class TrafficLooper
 
     companion object {
         private const val TRAFFIC_BATCH_SIZE = 500
+        private const val PERSIST_INTERVAL_MS = 60_000L
     }
 
     private var job: Job? = null
@@ -48,12 +51,13 @@ class TrafficLooper
         // finally traffic post
         if (!DataStore.profileTrafficStatistics) return
         withStateLock {
+            trafficUpdater?.updateAll(DataStore.profileTrafficStatistics)
             val traffic = mutableMapOf<Long, TrafficData>()
             data.proxy?.config?.trafficMap?.forEach { (_, ents) ->
                 for (ent in ents) {
                     val item = idMap[ent.id] ?: return@forEach
-                    ent.rx = item.rx
-                    ent.tx = item.tx
+                    ent.rx = item.recordedRx
+                    ent.tx = item.recordedTx
                     ProfileManager.updateTraffic(ent.id, ent.rx, ent.tx)
                     traffic[ent.id] = TrafficData(
                         id = ent.id,
@@ -71,10 +75,12 @@ class TrafficLooper
                 }
             }
         }
+        TrafficReportReceiver.requestReport()
         Logs.d("finally traffic post done")
     }
 
     fun start() {
+        if (DataStore.profileTrafficStatistics) TrafficReportReceiver.requestReport()
         job = sc.launch { loop() }
     }
 
@@ -95,8 +101,8 @@ class TrafficLooper
             // post traffic when switch
             if (DataStore.profileTrafficStatistics) {
                 data.proxy?.config?.trafficMap?.get(tag)?.firstOrNull()?.let {
-                    it.rx = rx
-                    it.tx = tx
+                    it.rx = recordedRx
+                    it.tx = recordedTx
                     ProfileManager.updateTraffic(it.id, it.rx, it.tx)
                 }
             }
@@ -114,11 +120,11 @@ class TrafficLooper
         if (targetIds.isEmpty()) return
 
         withStateLock {
-            trafficUpdater?.updateAll()
+            trafficUpdater?.updateAll(DataStore.profileTrafficStatistics)
             val changed = linkedMapOf<Long, TrafficData>()
             idMap.forEach { (id, item) ->
                 if (id > 0L && id !in targetIds && item.hasTrafficDelta) {
-                    changed[id] = TrafficData(id = id, rx = item.rx, tx = item.tx)
+                    changed[id] = TrafficData(id = id, rx = item.recordedRx, tx = item.recordedTx)
                 }
             }
 
@@ -134,6 +140,8 @@ class TrafficLooper
                 idMap[id]?.apply {
                     tx = 0L
                     rx = 0L
+                    unrecordedTx = 0L
+                    unrecordedRx = 0L
                     txBase = 0L
                     rxBase = 0L
                     txRate = 0L
@@ -159,7 +167,7 @@ class TrafficLooper
     private suspend fun loop() {
         val delayMs = DataStore.speedInterval.toLong()
         val showDirectSpeed = DataStore.showDirectSpeed
-        val profileTrafficStatistics = DataStore.profileTrafficStatistics
+        var lastPersistAt = SystemClock.elapsedRealtime()
         if (delayMs == 0L) return
 
         // for display
@@ -205,7 +213,8 @@ class TrafficLooper
                     proxy.box.setV2rayStats(tags.joinToString("\n"))
                 }
 
-                trafficUpdater!!.updateAll()
+                val recordProfileTraffic = DataStore.profileTrafficStatistics
+                trafficUpdater!!.updateAll(recordProfileTraffic)
                 currentCoroutineContext().ensureActive()
 
                 // add all non-bypass to "main"
@@ -223,10 +232,20 @@ class TrafficLooper
                 }
 
                 val trafficUpdates = arrayListOf<TrafficData>()
-                if (profileTrafficStatistics) {
+                if (recordProfileTraffic) {
+                    val now = SystemClock.elapsedRealtime()
+                    if (now - lastPersistAt >= PERSIST_INTERVAL_MS) {
+                        idMap.forEach { (id, item) ->
+                            if (id > 0L) {
+                                ProfileManager.updateTraffic(id, item.recordedRx, item.recordedTx)
+                            }
+                        }
+                        lastPersistAt = now
+                        TrafficReportReceiver.requestReport()
+                    }
                     idMap.forEach { (id, item) ->
                         if (id > 0L && item.hasTrafficDelta) {
-                            trafficUpdates.add(TrafficData(id = id, rx = item.rx, tx = item.tx))
+                            trafficUpdates.add(TrafficData(id = id, rx = item.recordedRx, tx = item.recordedTx))
                         }
                     }
                 }

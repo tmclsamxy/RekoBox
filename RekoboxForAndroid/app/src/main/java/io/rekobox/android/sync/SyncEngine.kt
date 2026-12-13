@@ -50,6 +50,7 @@ object SyncEngine {
     private var timerJob: Job? = null
     private var retryDelayMs = 5_000L
     private var inited = false
+    private val sessionMutex = Mutex()
 
     /** 排队中的拉取：正在拉的时候又有人点了「立即拉取」 */
     private val pendingLock = Any()
@@ -99,12 +100,14 @@ object SyncEngine {
         }
     }
 
+    @Synchronized
     fun init() {
         if (inited) return
         inited = true
         SyncStore.load()
         state = if (loggedIn()) State.IDLE else State.LOGGED_OUT
         restartTimer()
+        TrafficReporter.requestReport()
 
         // 启动 3 秒后拉一次：等界面与数据库就绪，避免刷新时机太早
         scope.launch {
@@ -159,21 +162,23 @@ object SyncEngine {
                 callback(false, "服务端没有返回令牌")
                 return@launch
             }
-            if (SyncStore.username != username.trim()) {
-                // 换账号：旧的落地记录必须清掉，否则会把 A 的节点当成 B 的
-                SyncStore.nodes.clear()
-                SyncStore.lastVersion = 0
-                SyncStore.lastSyncAt = 0
-                SyncStore.lastCount = 0
-                SyncStore.saveNodes()
+            sessionMutex.withLock {
+                if (SyncStore.server != server || SyncStore.username != username.trim()) {
+                    SyncStore.nodes.clear()
+                    SyncStore.lastVersion = 0
+                    SyncStore.lastSyncAt = 0
+                    SyncStore.lastCount = 0
+                    SyncStore.saveNodes()
+                }
+                SyncStore.setSession(
+                    SyncStore.Session(server, username.trim(), token),
+                    body.optJSONObject("user")?.optString("role") ?: "",
+                )
+                SyncStore.lastError = ""
+                state = State.IDLE
+                restartTimer()
+                TrafficReporter.requestReport()
             }
-            SyncStore.server = server
-            SyncStore.username = username.trim()
-            SyncStore.token = token
-            SyncStore.role = body.optJSONObject("user")?.optString("role") ?: ""
-            SyncStore.lastError = ""
-            state = State.IDLE
-            restartTimer()
             notifyChanged()
             callback(true, "登录成功")
             syncNow("login")
@@ -181,23 +186,41 @@ object SyncEngine {
     }
 
     fun logout(callback: (() -> Unit)? = null) {
-        if (!loggedIn()) {
-            SyncStore.clearSession()
-            state = State.LOGGED_OUT
-            restartTimer()
-            notifyChanged()
-            callback?.invoke()
-            return
-        }
         scope.launch {
-            // 服务端连不上也要本地注销：令牌留在服务端不影响本机继续用
-            SyncApi.post(SyncStore.server, "/api/v1/auth/logout", SyncStore.token)
-            SyncStore.clearSession()
-            timerJob?.cancel()
-            state = State.LOGGED_OUT
-            notifyChanged()
+            val session = sessionMutex.withLock {
+                SyncStore.session().also { clearSession() }
+            }
+            if (session != null) SyncApi.post(session.server, "/api/v1/auth/logout", session.token)
             callback?.invoke()
         }
+    }
+
+    internal suspend fun expireSession(session: SyncStore.Session, error: String) {
+        sessionMutex.withLock {
+            if (SyncStore.session() == session) {
+                clearSession(error.ifEmpty { "登录已失效，请重新登录" })
+            }
+        }
+    }
+
+    internal suspend fun trafficSnapshot(): Pair<SyncStore.Session?, Map<Long, String>> =
+        sessionMutex.withLock {
+            val session = SyncStore.session()
+            val nodes = if (session == null) emptyMap() else {
+                SyncStore.nodes.entries.associate { (id, ref) -> ref.localId to id }
+            }
+            session to nodes
+        }
+
+    // Caller holds sessionMutex.
+    private fun clearSession(error: String = "") {
+        SyncStore.clearSession()
+        timerJob?.cancel()
+        retryJob?.cancel()
+        state = State.LOGGED_OUT
+        SyncStore.lastError = error
+        TrafficReporter.requestReport()
+        notifyChanged()
     }
 
     // ---------- 拉取 ----------
@@ -276,6 +299,7 @@ object SyncEngine {
 
     /** 一次拉取（含 unchanged 时的本地缺口修复）。调用方必须已持有 mutex。 */
     private suspend fun pullOnce(reason: String, force: Boolean) {
+        val session = SyncStore.session() ?: return
         var full = force
         var repaired = false
         while (true) {
@@ -284,36 +308,42 @@ object SyncEngine {
             if (!full && SyncStore.lastVersion > 0) path += "?version=${SyncStore.lastVersion}"
             Logs.d("sync pull: $reason${if (full) " (force)" else ""} $path")
 
-            val r = SyncApi.get(SyncStore.server, path, SyncStore.token)
-            if (!r.ok) {
-                fail(r)
-                return
-            }
-            val obj = try {
-                JSONObject(r.body ?: "{}")
-            } catch (e: Exception) {
-                JSONObject()
-            }
-            if (obj.optBoolean("unchanged")) {
-                // 服务端说版本没变。这只能说明它那边没改动，不能说明本机还是完好的：
-                // 用户可能删过节点，App 数据也可能被清过。发现本地缺东西就立刻强制拉一次，
-                // 否则本地会永远停在这个缺口上。
-                val throttled = System.currentTimeMillis() - lastRepairAt < REPAIR_THROTTLE_MS
-                if (!repaired && hasMissingLocalNodes() && !throttled) {
-                    lastRepairAt = System.currentTimeMillis()
-                    repaired = true
-                    full = true
-                    Logs.d("sync unchanged 但本地缺节点，强制全量重拉")
-                    continue
+            val r = SyncApi.get(session.server, path, session.token)
+            val repair = sessionMutex.withLock {
+                if (SyncStore.session() != session) return
+                if (!r.ok) {
+                    fail(r)
+                    return
                 }
-                // 注意：unchanged 也要刷新确认时间，见 finish()
-                finish(Stats(), unchanged = true)
-                return
+                val obj = try {
+                    JSONObject(r.body ?: "{}")
+                } catch (e: Exception) {
+                    JSONObject()
+                }
+                if (obj.optBoolean("unchanged")) {
+                    // 服务端说版本没变。这只能说明它那边没改动，不能说明本机还是完好的：
+                    // 用户可能删过节点，App 数据也可能被清过。发现本地缺东西就立刻强制拉一次，
+                    // 否则本地会永远停在这个缺口上。
+                    val throttled = System.currentTimeMillis() - lastRepairAt < REPAIR_THROTTLE_MS
+                    if (!repaired && hasMissingLocalNodes() && !throttled) {
+                        lastRepairAt = System.currentTimeMillis()
+                        repaired = true
+                        full = true
+                        Logs.d("sync unchanged 但本地缺节点，强制全量重拉")
+                        return@withLock true
+                    }
+                    // 注意：unchanged 也要刷新确认时间，见 finish()
+                    finish(Stats(), unchanged = true)
+                    return
+                }
+                val version = obj.optLong("version")
+                val arr = obj.optJSONArray("nodes") ?: JSONArray()
+                val stats = applyNodes(version, arr)
+                finish(stats, unchanged = false)
+                TrafficReporter.requestReport()
+                false
             }
-            val version = obj.optLong("version")
-            val arr = obj.optJSONArray("nodes") ?: JSONArray()
-            val stats = applyNodes(version, arr)
-            finish(stats, unchanged = false)
+            if (repair) continue
             return
         }
     }
@@ -450,12 +480,7 @@ object SyncEngine {
 
     private fun fail(r: SyncApi.Result) {
         if (r.status == 401) {
-            // 令牌失效（服务端删号 / 改口令 / 禁用）：清会话退回本地模式，不动本地节点
-            SyncStore.clearSession()
-            timerJob?.cancel()
-            state = State.LOGGED_OUT
-            SyncStore.lastError = r.error.ifEmpty { "登录已失效，请重新登录" }
-            notifyChanged()
+            clearSession(r.error.ifEmpty { "登录已失效，请重新登录" })
             return
         }
         SyncStore.lastError = r.error

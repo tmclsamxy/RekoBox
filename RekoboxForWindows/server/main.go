@@ -36,7 +36,7 @@ import (
 	"time"
 )
 
-const serverVersion = "2.1.0"
+const serverVersion = "2.2.0"
 
 var maxBodyBytes int64 = 8 << 20
 

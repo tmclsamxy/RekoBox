@@ -134,6 +134,7 @@ sudo bash <(curl -fsSL https://raw.githubusercontent.com/tmclsamxy/RekoBox/main/
 | `docs/05-acl-permission-groups.md` | 权限组：账号/组/节点模型、迁移、按组鉴权、版本失效机制、测试与上线 |
 | `docs/06-macos-port.md` | macOS 移植方案：界面一致性结论、共享树决策、M2 工具链、TUN 权限、签名公证、风险清单 |
 | `docs/07-traffic-stats.md` | 流量统计与访问目标：按账号×节点×天、7 天保留策略、上报协议、控制台页面、验收清单 |
+| `docs/08-android-traffic.md` | **交接文档**：Android 端接入流量上报（协议契约、代码锚点、实现草案、坑与验收清单） |
 
 ## 许可
 

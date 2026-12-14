@@ -49,16 +49,11 @@ fi
 mkdir -p "$BUILD_DIR"
 pushd "$BUILD_DIR" > /dev/null
 
-if [ ! -f jni/hev-socks5-tunnel/Android.mk ]; then
-    mkdir -p jni
-    rm -rf jni/hev-socks5-tunnel
-    # Git Bash 默认不创建真符号链接，ln -s 会退化成空目录，这里直接复制
-    if ! ln -sfn "$HEV_SRC" jni/hev-socks5-tunnel 2>/dev/null || [ ! -f jni/hev-socks5-tunnel/Android.mk ]; then
-        rm -rf jni/hev-socks5-tunnel
-        cp -r "$HEV_SRC" jni/hev-socks5-tunnel
-    fi
-    echo 'include $(call all-subdir-makefiles)' > jni/Android.mk
-fi
+# Materialize flattened header links in a private copy, never in the checkout.
+mkdir -p jni
+rm -rf jni/hev-socks5-tunnel
+cp -R "$HEV_SRC" jni/hev-socks5-tunnel
+echo 'include $(call all-subdir-makefiles)' > jni/Android.mk
 
 # Windows 上 NDK 只提供 ndk-build.cmd（无同名的可执行 shell 脚本）
 NDK_BUILD="$ANDROID_NDK_HOME/ndk-build"

@@ -1,94 +1,90 @@
-name: Build
+name: Android Build
 on:
   workflow_dispatch:
   push:
-    branches:
-      - main
-    paths:
-      - 'RekoboxForAndroid/nb4a.properties'
+    branches: [main]
+    paths: ['RekoboxForAndroid/nb4a.properties']
+  workflow_call:
+    inputs:
+      variant:
+        type: string
+        default: OssRelease
+      sign:
+        type: boolean
+        default: false
+    secrets:
+      KEYSTORE_PASS: {required: false}
+      ALIAS_NAME: {required: false}
+      ALIAS_PASS: {required: false}
+
+permissions:
+  contents: read
+
 jobs:
-  libcore:
-    name: Native Build (LibCore)
+  apk:
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     defaults:
       run:
         working-directory: RekoboxForAndroid
     steps:
-      - name: Checkout
-        uses: actions/checkout@v5
+      - uses: actions/checkout@v5
         with:
-          submodules: recursive
-      - name: Golang Status
-        run: find buildScript libcore/*.sh | xargs cat | sha1sum > golang_status
-      - name: Libcore Status
-        run: git ls-files libcore | xargs cat | sha1sum > libcore_status
-      - name: LibCore Cache
-        id: cache
-        uses: actions/cache@v5
+          persist-credentials: false
+      - uses: actions/setup-java@v5
         with:
-          path: |
-            RekoboxForAndroid/app/libs/libcore.aar
-          key: ${{ hashFiles('.github/workflows/*', 'RekoboxForAndroid/golang_status', 'RekoboxForAndroid/libcore_status') }}
-      - name: Install Golang
-        if: steps.cache.outputs.cache-hit != 'true'
-        uses: actions/setup-go@v6
+          distribution: temurin
+          java-version: '21'
+          cache: gradle
+      - uses: actions/setup-go@v6
         with:
-          go-version: ^1.25
-      - name: Native Build
-        if: steps.cache.outputs.cache-hit != 'true'
-        run: ./run lib core
-  build:
-    name: Build OSS APK
-    runs-on: ubuntu-latest
-    defaults:
-      run:
-        working-directory: RekoboxForAndroid
-    needs:
-      - libcore
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v5
-        with:
-          submodules: recursive
-      - name: Golang Status
-        run: find buildScript libcore/*.sh | xargs cat | sha1sum > golang_status
-      - name: Libcore Status
-        run: git ls-files libcore | xargs cat | sha1sum > libcore_status
-      - name: LibCore Cache
-        uses: actions/cache@v5
-        with:
-          path: |
-            RekoboxForAndroid/app/libs/libcore.aar
-          key: ${{ hashFiles('.github/workflows/*', 'RekoboxForAndroid/golang_status', 'RekoboxForAndroid/libcore_status') }}
-      - name: HevTun Status
+          go-version: '1.25.x'
+          cache-dependency-path: RekoboxForAndroid/libcore/go.mod
+      - name: Prepare Android SDK
         run: |
-          git submodule status RekoboxForAndroid/hev-socks5-tunnel > hev_status
-          cat buildScript/compile-hevtun.sh | sha1sum >> hev_status
-      - name: HevTun Cache
-        uses: actions/cache@v5
+          sdkmanager 'platforms;android-35' 'build-tools;35.0.0' 'ndk;25.0.8775105'
+          echo "sdk.dir=$ANDROID_HOME" > local.properties
+          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/25.0.8775105" >> "$GITHUB_ENV"
+      - uses: actions/cache@v5
+        id: core
         with:
-          path: |
-            RekoboxForAndroid/app/src/main/jniLibs
-          key: hevtun-${{ hashFiles('.github/workflows/*', 'RekoboxForAndroid/hev_status') }}
-      - name: Gradle cache
-        uses: actions/cache@v5
-        with:
-          path: ~/.gradle
-          key: gradle-oss-${{ hashFiles('**/*.gradle.kts') }}
-      - name: Gradle Build
+          path: RekoboxForAndroid/app/libs/libcore.aar
+          key: libcore-${{ hashFiles('.github/workflows/build.yml', 'RekoboxForAndroid/libcore/**', 'RekoboxForAndroid/buildScript/**') }}
+      - name: Build LibCore
+        if: steps.core.outputs.cache-hit != 'true'
+        run: |
+          ./run lib core
+          test -s app/libs/libcore.aar
+      - name: Prepare assets
+        run: ./run init action gradle
+      - name: Assemble APKs
         env:
+          VARIANT: ${{ inputs.variant || 'OssRelease' }}
+          SIGN: ${{ inputs.sign || false }}
+          KEYSTORE_PASS: ${{ secrets.KEYSTORE_PASS }}
+          ALIAS_NAME: ${{ secrets.ALIAS_NAME }}
+          ALIAS_PASS: ${{ secrets.ALIAS_PASS }}
           BUILD_PLUGIN: none
         run: |
-          echo "sdk.dir=${ANDROID_HOME}" > local.properties
-          echo "ndk.dir=${ANDROID_HOME}/ndk/25.0.8775105" >> local.properties
-          export LOCAL_PROPERTIES="${{ secrets.LOCAL_PROPERTIES }}"
-          ./run init action gradle
-          KEYSTORE_PASS="${{ secrets.KEYSTORE_PASS }}" ALIAS_NAME="${{ secrets.ALIAS_NAME }}" ALIAS_PASS="${{ secrets.ALIAS_PASS}}" ./gradlew app:assembleOssRelease
-          APK=$(find app/build/outputs/apk -name '*arm64-v8a*.apk')
-          APK=$(dirname $APK)
-          echo "APK=$(realpath $APK)" >> $GITHUB_ENV
-      - name: Upload Artifacts
-        uses: actions/upload-artifact@v7
+          if [[ "$SIGN" == true ]]; then
+            : "${KEYSTORE_PASS:?Missing KEYSTORE_PASS}" "${ALIAS_NAME:?Missing ALIAS_NAME}" "${ALIAS_PASS:?Missing ALIAS_PASS}"
+          else
+            unset KEYSTORE_PASS ALIAS_NAME ALIAS_PASS
+          fi
+          ./gradlew --no-daemon --max-workers=2 "app:assemble$VARIANT"
+          apks=(app/build/outputs/apk/*/*/*.apk)
+          [[ ${#apks[@]} == 4 ]]
+          for apk in "${apks[@]}"; do
+            unzip -tq "$apk"
+            unzip -Z1 "$apk" | grep -E '^lib/[^/]+/libgojni.so$'
+            unzip -Z1 "$apk" | grep -E '^lib/[^/]+/libhev-socks5-tunnel.so$'
+            if [[ "$SIGN" == true ]]; then
+              "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify "$apk"
+            fi
+          done
+      - uses: actions/upload-artifact@v7
         with:
-          name: RekoBox
-          path: ${{ env.APK }}
+          name: APKs
+          path: RekoboxForAndroid/app/build/outputs/apk/*/*/*.apk
+          if-no-files-found: error
+          retention-days: 7

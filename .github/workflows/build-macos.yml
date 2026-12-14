@@ -11,14 +11,18 @@ on:
         required: false
         default: "true"
   push:
-    tags:
-      - 'v*'
     branches:
       - main
     paths:
       - 'RekoboxForMac/**'
       - 'RekoboxForWindows/**'
+      - '!RekoboxForWindows/server/**'
+      - '!**/*.md'
+      - '!**/docs/**'
       - '.github/workflows/build-macos.yml'
+
+permissions:
+  contents: read
 
 concurrency:
   group: macos-${{ github.ref }}

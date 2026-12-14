@@ -240,7 +240,11 @@ func main() {
 	// 流量统计的后台协程：定时刷盘 + 定时清理过期明细，退出时再刷一次
 	trafficCtx, stopTraffic := context.WithCancel(context.Background())
 	defer stopTraffic()
-	go traffic.Run(trafficCtx)
+	flushed := make(chan struct{})
+	go func() {
+		defer close(flushed)
+		traffic.Run(trafficCtx)
+	}()
 
 	httpServer := &http.Server{
 		Addr:              *addr,
@@ -261,8 +265,11 @@ func main() {
 		log.Println("收到退出信号，正在关闭...")
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
-		_ = httpServer.Shutdown(ctx)
+		if err := httpServer.Shutdown(ctx); err != nil {
+			log.Printf("HTTP shutdown: %v", err)
+		}
 		stopTraffic() // 让 traffic.Run 收尾刷盘
+		<-flushed
 		close(done)
 	}()
 

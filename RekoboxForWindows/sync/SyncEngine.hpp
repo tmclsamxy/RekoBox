@@ -71,6 +71,7 @@ namespace NekoGui_sync {
         // 不能只靠服务端版本号判断：版本没变时服务端会回 unchanged，
         // 客户端就什么都拿不到，表现为"点了没反应"。
         void syncNow(const QString &reason, bool force = false);
+        void onProxyStopped();
 
         // 只读模式：本地改动不再上传。保留空实现供 db 层回调调用。
         void noteLocalChange();
@@ -125,6 +126,7 @@ namespace NekoGui_sync {
 
         bool inited = false;
         bool pulling_ = false;
+        bool deferred_ = false;
         bool queued_ = false;
         bool queuedForce_ = false; // 排队那一轮是否为强制全量
         bool applying_ = false;

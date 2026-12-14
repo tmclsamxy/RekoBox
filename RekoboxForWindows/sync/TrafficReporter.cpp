@@ -1,6 +1,7 @@
 #include "TrafficReporter.hpp"
 
 #include <QDate>
+#include <QUuid>
 #include <QDebug>
 #include <QMetaObject>
 
@@ -21,7 +22,6 @@ namespace NekoGui_sync {
         constexpr int kMaxItemsPerReport = 300;     // 与服务端 trafficMaxItemsPerReport 对齐
         constexpr int kMaxHostsPerReport = 400;     // 与服务端 trafficMaxHostsPerReport 对齐
         constexpr int kMaxPendingDests = 800;       // 本地最多攒多少个不同目标
-        constexpr int kMaxSeenConns = 4000;         // 连接去重表的上限
 
         // 目标域名归一化：小写、去协议、去端口、去 path、去结尾点。
         // 与服务端 normalizeHost 保持一致，两边都做一遍是为了展示口径统一。
@@ -77,25 +77,18 @@ namespace NekoGui_sync {
 
     // ---- 采集线程入口 ----
     void TrafficReporter::noteConnections(const QJsonArray &connList) {
-        if (g_instance == nullptr || connList.isEmpty()) return;
+        if (g_instance == nullptr) return;
         if (!g_instance->active.load(std::memory_order_relaxed)) return;
 
-        quint64 snapMax = 0;
-        for (const auto &v: connList) {
-            const auto id = static_cast<quint64>(v.toObject().value(QStringLiteral("ID")).toDouble());
-            if (id > snapMax) snapMax = id;
-        }
-
         QMutexLocker lk(&g_instance->mu);
-        // 内核重启后连接 ID 从头开始，这时清掉去重表，否则新连接全被当成旧的
-        if (snapMax < g_instance->maxConnId) g_instance->seenConns.clear();
-        if (snapMax > g_instance->maxConnId) g_instance->maxConnId = snapMax;
+        QSet<quint64> current;
 
         for (const auto &v: connList) {
             const auto o = v.toObject();
             const auto id = static_cast<quint64>(o.value(QStringLiteral("ID")).toDouble());
-            if (id == 0 || g_instance->seenConns.contains(id)) continue;
-            g_instance->seenConns.insert(id);
+            if (id == 0 || current.contains(id)) continue;
+            current.insert(id);
+            if (g_instance->seenConns.contains(id)) continue;
 
             const auto host = NormalizeHost(o.value(QStringLiteral("Dest")).toString());
             if (host.isEmpty() || host == QStringLiteral("localhost")) continue;
@@ -106,14 +99,7 @@ namespace NekoGui_sync {
             g_instance->pendingDests[host] += 1;
         }
 
-        if (g_instance->seenConns.size() > kMaxSeenConns) {
-            // 只保留最近的一批，够去重就行
-            QSet<quint64> kept;
-            for (const auto &id: g_instance->seenConns) {
-                if (id > g_instance->maxConnId - kMaxSeenConns) kept.insert(id);
-            }
-            g_instance->seenConns = kept;
-        }
+        g_instance->seenConns.swap(current);
     }
 
     bool TrafficReporter::wantsDestinations() {
@@ -130,17 +116,22 @@ namespace NekoGui_sync {
     // ---- 汇总 ----
 
     void TrafficReporter::collect() {
-        const bool online = SyncEngine::instance()->store()->loggedIn();
+        const auto *store = SyncEngine::instance()->store();
+        const bool online = store->loggedIn();
         active.store(online, std::memory_order_relaxed);
 
         QMutexLocker lk(&mu);
-        if (!online) {
+        if (!online || sessionToken != store->token) {
+            sessionToken = store->token;
+            batches.clear();
+            sending = false;
+            seenConns.clear();
             // 未登录：不攒历史。登录后从登录那一刻开始算，不追溯登录前的流量。
             baseline.clear();
             pending.clear();
             pendingNames.clear();
             pendingDests.clear();
-            return;
+            if (!online) return;
         }
 
         auto *pm = NekoGui::profileManager;
@@ -152,7 +143,7 @@ namespace NekoGui_sync {
             if (!ent || !ent->traffic_data) continue;
             if (!ent->sync_id.startsWith(QStringLiteral("srv:"))) continue; // 只报云端节点
             const auto nodeId = ent->sync_id.mid(4);
-            if (nodeId.isEmpty()) continue;
+            if (nodeId.isEmpty() || store->nodes.value(nodeId).linkHash.isEmpty()) continue;
 
             alive.insert(pair.first);
             const qint64 up = ent->traffic_data->uplink;
@@ -203,7 +194,14 @@ namespace NekoGui_sync {
         QJsonArray hosts;
         {
             QMutexLocker lk(&mu);
-            if (pending.isEmpty() && pendingDests.isEmpty()) return;
+            if (sending) return;
+            // Bound offline memory; leave new deltas aggregated until the queue drains.
+            if (batches.size() >= 64) {
+                lk.unlock();
+                sendHead();
+                return;
+            }
+            if (batches.isEmpty() && pending.isEmpty() && pendingDests.isEmpty()) return;
 
             int n = 0;
             for (auto it = pending.constBegin(); it != pending.constEnd(); ++it) {
@@ -235,9 +233,12 @@ namespace NekoGui_sync {
             }
 
             // 取走：失败时由回调放回去
-            pending.clear();
-            pendingNames.clear();
-            pendingDests.clear();
+            for (const auto &item : items) {
+                const auto key = item.toObject().value("node").toString();
+                pending.remove(key);
+                pendingNames.remove(key);
+            }
+            for (const auto &item : hosts) pendingDests.remove(item.toObject().value("host").toString());
         }
 
         QJsonObject body;
@@ -245,10 +246,22 @@ namespace NekoGui_sync {
         body.insert(QStringLiteral("items"), items);
         body.insert(QStringLiteral("hosts"), hosts);
 
-        SyncEngine::instance()->postTraffic(body, [this, items, hosts](bool ok, const QString &err) {
-            QMutexLocker lk(&mu);
+        if (!items.isEmpty() || !hosts.isEmpty()) {
+            body.insert("report_id", QUuid::createUuid().toString(QUuid::WithoutBraces));
+            batches.enqueue(body);
+        }
+        sendHead();
+    }
+
+    void TrafficReporter::sendHead() {
+        sending = true;
+        SyncEngine::instance()->postTraffic(batches.head(), [this, token = sessionToken](bool ok, const QString &err) {
+            if (token != sessionToken) return;
+            sending = false;
             if (ok) {
+                batches.dequeue();
                 lastErr.clear();
+                if (!batches.isEmpty()) QTimer::singleShot(0, this, &TrafficReporter::collectAndSend);
                 return;
             }
             const auto reason = err.isEmpty() ? QStringLiteral("上报失败") : err;
@@ -256,24 +269,6 @@ namespace NekoGui_sync {
                 // 服务器离线时会每轮都失败，只在原因变化时记一条，避免刷日志
                 lastErr = reason;
                 qWarning().noquote() << "[traffic] 上报失败：" << reason << "（数据已放回缓冲，下次重试）";
-            }
-            // 放回缓冲，下一轮重试。只按上限合并，宁可少记一点也不让内存无限涨。
-            for (const auto &v: items) {
-                const auto o = v.toObject();
-                const auto node = o.value(QStringLiteral("node")).toString();
-                if (node.isEmpty() || pending.size() >= kMaxItemsPerReport) continue;
-                auto &acc = pending[node];
-                acc.first += static_cast<qint64>(o.value(QStringLiteral("up")).toDouble());
-                acc.second += static_cast<qint64>(o.value(QStringLiteral("down")).toDouble());
-                const auto name = o.value(QStringLiteral("name")).toString();
-                if (!name.isEmpty()) pendingNames.insert(node, name);
-            }
-            for (const auto &v: hosts) {
-                const auto o = v.toObject();
-                const auto host = o.value(QStringLiteral("host")).toString();
-                if (host.isEmpty()) continue;
-                if (pendingDests.size() >= kMaxPendingDests && !pendingDests.contains(host)) continue;
-                pendingDests[host] += o.value(QStringLiteral("count")).toInt(1);
             }
         });
     }

@@ -14,6 +14,7 @@ import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONArray
 import org.json.JSONObject
 import java.time.LocalDate
+import java.util.UUID
 
 /** Reports incremental traffic from Room in the process that owns the sync session. */
 internal object TrafficReporter {
@@ -30,7 +31,9 @@ internal object TrafficReporter {
         onUndeliveredElement = { it?.complete(Unit) },
     )
     private val baseline = HashMap<Long, Counter>()
-    private val pending = LinkedHashMap<String, Pending>()
+    private val byDate = linkedMapOf<LocalDate, LinkedHashMap<String, Pending>>()
+    private data class Batch(val id: String, val items: Map<String, Pending>)
+    private var retryBatch: Batch? = null
     private var session: SyncStore.Session? = null
     private var retryAt = 0L
     private var retryDelay = RETRY_MIN_MS
@@ -69,7 +72,8 @@ internal object TrafficReporter {
         if (session != currentSession || !enabled) {
             session = currentSession
             baseline.clear()
-            pending.clear()
+            byDate.clear()
+            retryBatch = null
             resetRetry()
         }
         if (currentSession == null || !enabled) return
@@ -81,6 +85,7 @@ internal object TrafficReporter {
     }
 
     private fun collect(nodes: Map<Long, String>) {
+        val date = LocalDate.now()
         val seen = HashSet<Long>()
         for (ids in nodes.keys.chunked(MAX_ITEMS)) {
             for (profile in SagerDatabase.proxyDao.getEntities(ids)) {
@@ -94,6 +99,7 @@ internal object TrafficReporter {
                 val down = (current.down - previous.down).coerceAtLeast(0)
                 if (up == 0L && down == 0L) continue
 
+                val pending = byDate.getOrPut(date) { linkedMapOf() }
                 val old = pending[node]
                 val name = runCatching { profile.displayName() }.getOrNull().orEmpty()
                 pending[node] = Pending(
@@ -107,25 +113,32 @@ internal object TrafficReporter {
     }
 
     private suspend fun send(currentSession: SyncStore.Session) {
-        while (pending.isNotEmpty() && SyncStore.session() == currentSession &&
+        while (byDate.isNotEmpty() && SyncStore.session() == currentSession &&
             DataStore.profileTrafficStatistics
         ) {
-            val batch = pending.entries.take(MAX_ITEMS).associate { (node, item) ->
+            val (date, pending) = byDate.entries.first()
+            val batch = retryBatch ?: Batch(UUID.randomUUID().toString(), pending.entries.take(MAX_ITEMS).associate { (node, item) ->
                 node to item.copy(
                     up = item.up.coerceAtMost(MAX_BYTES_PER_ITEM),
                     down = item.down.coerceAtMost(MAX_BYTES_PER_ITEM),
                 )
-            }
+            }).also { retryBatch = it }
             val items = JSONArray()
-            for ((node, item) in batch) {
+            for ((node, item) in batch.items) {
                 items.put(JSONObject().put("node", node).put("name", item.name)
                     .put("up", item.up).put("down", item.down))
             }
-            val payload = JSONObject().put("date", LocalDate.now().toString()).put("items", items)
+            val payload = JSONObject().put("date", date.toString()).put("items", items)
             val result = SyncApi.post(
-                currentSession.server, "/api/v1/traffic/report", currentSession.token, payload,
+                currentSession.server, "/api/v1/traffic/report", currentSession.token, payload, batch.id,
             )
-            if (!result.ok) {
+            if (result.code == "stale_date") {
+                byDate.remove(date)
+                retryBatch = null
+                resetRetry()
+                continue
+            }
+            if (!result.ok || runCatching { JSONObject(result.body.orEmpty()).opt("ok") }.getOrNull() != true) {
                 if (result.status == 401) {
                     SyncEngine.expireSession(currentSession, result.error)
                 } else {
@@ -135,13 +148,15 @@ internal object TrafficReporter {
                 return
             }
 
-            for ((node, sent) in batch) {
+            retryBatch = null
+            for ((node, sent) in batch.items) {
                 val original = pending.getValue(node)
                 val up = original.up - sent.up
                 val down = original.down - sent.down
                 pending.remove(node)
                 if (up != 0L || down != 0L) pending[node] = original.copy(up = up, down = down)
             }
+            if (pending.isEmpty()) byDate.remove(date)
             resetRetry()
         }
     }

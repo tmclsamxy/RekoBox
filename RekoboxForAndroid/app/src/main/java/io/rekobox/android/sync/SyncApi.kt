@@ -38,8 +38,8 @@ object SyncApi {
     fun get(server: String, path: String, token: String): Result =
         request("GET", server, path, token, null)
 
-    fun post(server: String, path: String, token: String, payload: JSONObject? = null): Result =
-        request("POST", server, path, token, payload)
+    fun post(server: String, path: String, token: String, payload: JSONObject? = null, reportId: String? = null): Result =
+        request("POST", server, path, token, payload, reportId)
 
     fun put(server: String, path: String, token: String, payload: JSONObject): Result =
         request("PUT", server, path, token, payload)
@@ -50,11 +50,13 @@ object SyncApi {
         path: String,
         token: String,
         payload: JSONObject?,
+        reportId: String? = null,
     ): Result {
         var conn: HttpURLConnection? = null
         return try {
             conn = (URL(server + path).openConnection() as HttpURLConnection).apply {
                 requestMethod = method
+                if (reportId != null) setRequestProperty("Idempotency-Key", reportId)
                 connectTimeout = TIMEOUT_MS
                 readTimeout = TIMEOUT_MS
                 setRequestProperty("Accept", "application/json")

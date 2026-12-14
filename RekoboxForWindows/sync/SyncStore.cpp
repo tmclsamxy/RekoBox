@@ -107,8 +107,7 @@ namespace NekoGui_sync {
         lastSyncAt = 0;
         lastCount = 0;
         lastError.clear();
-        // 落地记录一并清掉：重新登录时按服务端现状重建，不会留下孤儿
-        nodes.clear();
+        // Keep ownership until the next valid snapshot can reconcile retained profiles.
         saveState();
         saveNodes();
     }

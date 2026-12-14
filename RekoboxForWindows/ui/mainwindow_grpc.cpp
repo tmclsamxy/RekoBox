@@ -6,6 +6,7 @@
 #include "db/traffic/TrafficLooper.hpp"
 #include "rpc/gRPC.h"
 #include "sync/TrafficReporter.hpp"
+#include "sync/SyncEngine.hpp"
 #include "ui/widget/MessageBoxTimer.h"
 
 #include <QTimer>
@@ -478,6 +479,7 @@ void MainWindow::neko_stop(bool crash, bool sem) {
         // 同 neko_start：running 只允许 UI 线程写（见那里的说明）
         runOnUiThread([this, id] {
             std::atomic_store(&running, std::shared_ptr<NekoGui::ProxyEntity>());
+            NekoGui_sync::SyncEngine::instance()->onProxyStopped();
             refresh_status();
             refresh_proxy_list(id);
         });

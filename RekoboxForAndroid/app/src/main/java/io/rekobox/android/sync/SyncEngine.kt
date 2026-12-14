@@ -51,6 +51,11 @@ object SyncEngine {
     private var retryDelayMs = 5_000L
     private var inited = false
     private val sessionMutex = Mutex()
+    @Volatile private var deferredRemoval = false
+
+    fun onProxyStopped() {
+        if (deferredRemoval && loggedIn()) syncNow("stopped", force = true)
+    }
 
     /** 排队中的拉取：正在拉的时候又有人点了「立即拉取」 */
     private val pendingLock = Any()
@@ -164,7 +169,9 @@ object SyncEngine {
             }
             sessionMutex.withLock {
                 if (SyncStore.server != server || SyncStore.username != username.trim()) {
-                    SyncStore.nodes.clear()
+                    SyncStore.nodes.entries.forEach { (id, ref) ->
+                        SyncStore.nodes[id] = ref.copy(hash = "")
+                    }
                     SyncStore.lastVersion = 0
                     SyncStore.lastSyncAt = 0
                     SyncStore.lastCount = 0
@@ -181,7 +188,7 @@ object SyncEngine {
             }
             notifyChanged()
             callback(true, "登录成功")
-            syncNow("login")
+            syncNow("login", force = true)
         }
     }
 
@@ -207,7 +214,7 @@ object SyncEngine {
         sessionMutex.withLock {
             val session = SyncStore.session()
             val nodes = if (session == null) emptyMap() else {
-                SyncStore.nodes.entries.associate { (id, ref) -> ref.localId to id }
+                SyncStore.nodes.entries.filter { it.value.hash.isNotEmpty() }.associate { (id, ref) -> ref.localId to id }
             }
             session to nodes
         }
@@ -320,7 +327,15 @@ object SyncEngine {
                 } catch (e: Exception) {
                     JSONObject()
                 }
-                if (obj.optBoolean("unchanged")) {
+                val version = when (val raw = obj.opt("version")) {
+                    is Int -> raw.toLong()
+                    is Long -> raw
+                    else -> -1L
+                }
+                val invalid = "节点列表不完整，已保留本地配置"
+                require(version >= 0) { invalid }
+                if (obj.opt("unchanged") == true) {
+                    require(!full && version > 0 && version == SyncStore.lastVersion) { invalid }
                     // 服务端说版本没变。这只能说明它那边没改动，不能说明本机还是完好的：
                     // 用户可能删过节点，App 数据也可能被清过。发现本地缺东西就立刻强制拉一次，
                     // 否则本地会永远停在这个缺口上。
@@ -336,8 +351,14 @@ object SyncEngine {
                     finish(Stats(), unchanged = true)
                     return
                 }
-                val version = obj.optLong("version")
-                val arr = obj.optJSONArray("nodes") ?: JSONArray()
+                val arr = requireNotNull(obj.optJSONArray("nodes")) { invalid }
+                require(obj.opt("count") == arr.length()) { invalid }
+                val ids = HashSet<String>()
+                for (i in 0 until arr.length()) {
+                    val entry = requireNotNull(arr.optJSONObject(i)) { invalid }
+                    val id = (entry.opt("id") as? String).orEmpty().trim()
+                    require(id.isNotEmpty() && ids.add(id) && !(entry.opt("link") as? String).isNullOrBlank()) { invalid }
+                }
                 val stats = applyNodes(version, arr)
                 finish(stats, unchanged = false)
                 TrafficReporter.requestReport()
@@ -383,7 +404,15 @@ object SyncEngine {
             val hash = sha1(link)
             val ref = SyncStore.nodes[id]
             val existing = ref?.let { SagerDatabase.proxyDao.getById(it.localId) }
-            if (existing != null && ref.hash == hash) continue // 链接没变：本地改名/调参保留
+            if (existing != null && ref.hash == hash) {
+                val gid = ensureGroup(groupIds, o.optString("group"))
+                if (existing.groupId != gid) {
+                    existing.groupId = gid
+                    ProfileManager.updateProfile(existing)
+                    updated++
+                }
+                continue
+            }
 
             val bean = LinkParser.parse(link)
             if (bean == null) {
@@ -392,7 +421,7 @@ object SyncEngine {
                 // hasMissingLocalNodes() 恒为真 → 触发无休止的强制重拉。
                 // 直接丢掉引用；管理员修好链接后服务端版本会变，届时自然会重新建。
                 if (existing == null) SyncStore.nodes.remove(id)
-                Logs.w("skip unparsable link: ${o.optString("name")}")
+                Logs.w("skip unparsable node: $id")
                 continue
             }
 
@@ -413,11 +442,12 @@ object SyncEngine {
             }
             if (result.isFailure) {
                 skipped++
-                Logs.w("apply node failed: ${o.optString("name")}", result.exceptionOrNull() ?: Exception())
+                Logs.w("apply node failed: $id")
             }
         }
 
         // 服务端已删除或已禁用（禁用不下发）
+        deferredRemoval = false
         val gone = SyncStore.nodes.keys.filter { it !in alive }
         for (id in gone) {
             val ref = SyncStore.nodes[id] ?: continue
@@ -426,7 +456,9 @@ object SyncEngine {
                 SyncStore.nodes.remove(id)
                 continue
             }
-            if (DataStore.selectedProxy == profile.id) {
+            if (DataStore.serviceState.started && (DataStore.selectedProxy == profile.id || DataStore.currentProfile == profile.id)) {
+                deferredRemoval = true
+                SyncStore.nodes[id] = ref.copy(hash = "")
                 // 正在用这条节点：等用户切走后再删，避免连接被打断
                 Logs.w("keep selected profile for later removal: ${profile.displayName()}")
                 continue
@@ -436,7 +468,7 @@ object SyncEngine {
             removed++
         }
 
-        SyncStore.lastVersion = version
+        SyncStore.lastVersion = if (deferredRemoval) 0L else version
         SyncStore.lastCount = arr.length()
         SyncStore.lastSyncAt = System.currentTimeMillis()
         SyncStore.lastError = ""

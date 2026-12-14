@@ -65,7 +65,12 @@ namespace NekoGui_sync {
         if (verb == "GET") {
             reply = nam.get(req);
         } else {
-            const auto payload = QJsonDocument(body).toJson(QJsonDocument::Compact);
+            auto fields = body;
+            if (path == "/api/v1/traffic/report") {
+                const auto key = fields.take("report_id").toString().toLatin1();
+                if (!key.isEmpty()) req.setRawHeader("Idempotency-Key", key);
+            }
+            const auto payload = QJsonDocument(fields).toJson(QJsonDocument::Compact);
             reply = verb == "POST" ? nam.post(req, payload) : nam.put(req, payload);
         }
 

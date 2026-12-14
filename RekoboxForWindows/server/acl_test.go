@@ -30,6 +30,22 @@ type testEnv struct {
 	ts      *httptest.Server
 }
 
+func TestFailedNodeSaveRestoresSnapshot(t *testing.T) {
+	e := newTestEnv(t)
+	ids := e.seedNodes(2)
+	v, updated, _ := e.nodes.Version()
+	e.nodes.dir = e.nodes.path() // existing file cannot be a directory
+	if _, err := e.nodes.SetEnabled(ids, false); err == nil {
+		t.Fatal("expected failed write")
+	}
+	if _, err := e.nodes.Delete(ids[:1]); err == nil {
+		t.Fatal("expected failed delete")
+	}
+	if got, at, _ := e.nodes.Version(); got != v || at != updated || len(e.nodes.List()) != 2 {
+		t.Fatal("failed write changed live nodes or revision")
+	}
+}
+
 func newTestEnv(t *testing.T) *testEnv {
 	t.Helper()
 	dir := t.TempDir()

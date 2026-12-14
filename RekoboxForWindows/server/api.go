@@ -373,7 +373,12 @@ func (s *Server) handleTrafficReport(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	accepted, err := s.traffic.Report(u.Name, req.Date, req.Items, req.Hosts)
+	id := r.Header.Get("Idempotency-Key")
+	if len(id) > 64 || (id != "" && req.Date == "") {
+		writeErr(w, http.StatusBadRequest, "bad_request", "invalid report key or date")
+		return
+	}
+	accepted, err := s.traffic.reportBatch(u.Name, req.Date, req.Items, req.Hosts, id)
 	if errors.Is(err, ErrTrafficDate) {
 		writeErr(w, http.StatusBadRequest, "stale_date",
 			"上报日期超出保留窗口（只收最近 "+strconv.Itoa(s.traffic.Retention())+" 天）")

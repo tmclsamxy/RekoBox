@@ -151,7 +151,7 @@ namespace NekoGui_sync {
         }
         prepareApi();
         api->post("/api/v1/traffic/report", body, [cb](const ApiResult &r) {
-            if (cb) cb(r.ok(), r.error);
+            if (cb) cb((r.ok() && r.body.value("ok").toBool()) || r.code == "stale_date", r.error);
         });
     }
 
@@ -225,8 +225,8 @@ namespace NekoGui_sync {
             return;
         }
 
-        state.server = url;
         prepareApi();
+        api->setBaseUrl(url);
         api->setToken("");
 
         QJsonObject body;
@@ -234,7 +234,7 @@ namespace NekoGui_sync {
         body.insert("password", password);
         body.insert("device", state.deviceName);
 
-        api->post("/api/v1/auth/login", body, [this, user = username.trimmed()](const ApiResult &r) {
+        api->post("/api/v1/auth/login", body, [this, url, user = username.trimmed()](const ApiResult &r) {
             if (!r.ok()) {
                 emit loginFinished(false, r.error.isEmpty() ? QObject::tr("登录失败") : r.error);
                 return;
@@ -244,13 +244,13 @@ namespace NekoGui_sync {
                 emit loginFinished(false, QObject::tr("服务端没有返回令牌"));
                 return;
             }
-            if (state.username != user) {
-                // 换了账号：旧的落地记录不能留，否则会把 A 的节点当成 B 的
-                state.nodes.clear();
+            if (state.username != user || state.server != url) {
+                for (auto &ref : state.nodes) ref.linkHash.clear();
                 state.lastVersion = 0;
                 state.lastSyncAt = 0;
                 state.lastCount = 0;
             }
+            state.server = url;
             state.username = user;
             state.token = token;
             state.role = r.body.value("user").toObject().value("role").toString();
@@ -260,7 +260,7 @@ namespace NekoGui_sync {
             restartTimer();
             emit loginFinished(true, QObject::tr("登录成功"));
             emit stateChanged();
-            syncNow("login");
+            syncNow("login", true);
         });
     }
 
@@ -306,18 +306,36 @@ namespace NekoGui_sync {
         runPull(0, force);
     }
 
+    void SyncEngine::onProxyStopped() {
+        if (deferred_ && state.loggedIn()) syncNow("stopped", true);
+    }
+
     void SyncEngine::runPull(int attempt, bool force) {
         prepareApi();
         auto path = QStringLiteral("/api/v1/nodes");
         // force：不带 version，服务端必定走全量分支
         if (!force && state.lastVersion > 0) path += QStringLiteral("?version=%1").arg(state.lastVersion);
 
-        api->get(path, [this, attempt, force](const ApiResult &r) {
+        api->get(path, [this, token = state.token, force](const ApiResult &r) {
+            if (token != state.token) {
+                pulling_ = queued_ = queuedForce_ = false;
+                if (state.loggedIn()) syncNow("session", true);
+                return;
+            }
             if (!r.ok()) {
                 finishFail(r);
                 return;
             }
+            const auto invalid = [this] {
+                ApiResult bad;
+                bad.status = 502;
+                bad.error = QObject::tr("节点列表不完整，已保留本地配置");
+                finishFail(bad);
+            };
+            const auto version = r.body.value("version").toInteger(-1);
+            if (version < 0) return invalid();
             if (r.body.value("unchanged").toBool()) {
+                if (force || version != state.lastVersion || version == 0) return invalid();
                 // 服务端说版本没变。这只能说明它那边没改动，不能说明本机还是完好的：
                 // 用户可能删过节点、配置目录也可能被清过。发现本地缺东西就立刻强制拉一次，
                 // 否则本地会永远停在这个缺口上。
@@ -333,8 +351,15 @@ namespace NekoGui_sync {
                 finishOk(PullStats{}, true);
                 return;
             }
-            const auto version = static_cast<qint64>(r.body.value("version").toDouble());
             const auto nodes = r.body.value("nodes").toArray();
+            if (!r.body.value("nodes").isArray() || r.body.value("count").toInteger(-1) != nodes.size()) return invalid();
+            QSet<QString> ids;
+            for (const auto &item : nodes) {
+                const auto node = item.toObject();
+                const auto id = node.value("id").toString().trimmed();
+                if (id.isEmpty() || ids.contains(id) || node.value("link").toString().trimmed().isEmpty()) return invalid();
+                ids.insert(id);
+            }
             const auto stats = applyNodes(version, nodes);
             finishOk(stats, false);
         });
@@ -352,6 +377,7 @@ namespace NekoGui_sync {
 
     PullStats SyncEngine::applyNodes(qint64 version, const QJsonArray &nodes) {
         applying_ = true;
+        deferred_ = false;
         PullStats st;
         auto *pm = NekoGui::profileManager;
         QSet<QString> alive;
@@ -376,6 +402,10 @@ namespace NekoGui_sync {
             const bool known = !ref.syncId.isEmpty();
 
             if (ent && known && ref.linkHash == hash) {
+                if (ent->gid != gid) {
+                    pm->MoveProfile(ent, gid);
+                    st.updated++;
+                }
                 // 链接没变：保持本地现状（用户的改名、调参不会被覆盖）
                 orderByGroup[gid].append(ent->id);
                 continue;
@@ -388,7 +418,7 @@ namespace NekoGui_sync {
                 // 留着它会让 HasMissingLocalNodes() 恒为真，触发无休止的强制重拉。
                 // 直接丢掉引用；管理员修好链接后服务端版本会变，届时自然会重新建。
                 if (ent == nullptr) state.nodes.remove(id);
-                qDebug() << "[sync] 跳过无法解析的节点:" << o.value("name").toString() << link.left(48);
+                qDebug() << "[sync] skipped invalid node" << id;
                 continue;
             }
 
@@ -404,6 +434,7 @@ namespace NekoGui_sync {
                 // 管理员把协议换了（比如 tuic → vless）：旧的 bean 类型不兼容，重建一条
                 const int oldId = ent->id;
                 if (NekoGui::dataStore->started_id == oldId) {
+                    deferred_ = true;
                     st.skipped++; // 正在跑：这一轮先不动，停止后再换
                     orderByGroup[gid].append(oldId);
                     continue;
@@ -450,6 +481,7 @@ namespace NekoGui_sync {
                 continue;
             }
             if (NekoGui::dataStore->started_id == ent->id) {
+                deferred_ = true;
                 // 正在跑这条节点：等用户停止代理后再删，避免连接被打断
                 if (MW_show_log) {
                     MW_show_log(QObject::tr("[订阅]「%1」已在服务端移除，停止代理后自动删除")
@@ -478,7 +510,7 @@ namespace NekoGui_sync {
             if (MW_dialog_message) MW_dialog_message("SyncEngine", "refresh");
         }
 
-        state.lastVersion = version;
+        state.lastVersion = deferred_ ? 0 : version;
         state.lastCount = nodes.size();
         state.lastSyncAt = NowMs();
         state.lastError.clear();

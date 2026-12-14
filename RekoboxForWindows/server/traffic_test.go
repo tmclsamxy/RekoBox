@@ -15,6 +15,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -166,6 +167,36 @@ func TestTrafficRetentionKeepsTotals(t *testing.T) {
 }
 
 // 数据要能在重启后读回来（明细 + 累计）。
+func TestBatchRetryAcrossRestart(t *testing.T) {
+	dir := t.TempDir()
+	date := testDay(-1)
+	open := func() *TrafficStore {
+		s, err := OpenTrafficStore(dir, trafficDefaultRetention)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return s
+	}
+	s := open()
+	send := func(user, key string) {
+		n, err := s.reportBatch(user, date, []TrafficItem{{Node: "n", Up: 10}}, []HostItem{{Host: "example.org", Count: 1}}, key)
+		if err != nil || n != 1 {
+			t.Fatalf("report: %d %v", n, err)
+		}
+	}
+	send("a", "first")
+	send("a", "first")
+	s.Flush()
+	s = open()
+	send("a", "first")
+	send("b", "first")
+	send("a", "second")
+	v := s.Snapshot(date, time.Now())
+	if v.DayUp != 30 || v.TotalUp != 30 || s.days[date].hosts["a"].Hosts["example.org"] != 2 {
+		t.Fatalf("bad totals: %+v", v)
+	}
+}
+
 func TestTrafficPersistsAcrossRestart(t *testing.T) {
 	dir := t.TempDir()
 	store, err := OpenTrafficStore(dir, trafficDefaultRetention)
@@ -223,6 +254,36 @@ func TestTrafficRejectsStaleDate(t *testing.T) {
 }
 
 // 普通账号只能写自己的统计；管理端查询只有管理员能开。
+func TestReportHeaderAndLegacyClients(t *testing.T) {
+	e := newTestEnv(t)
+	e.mustUser("alice", "secret1", "user")
+	token := e.login("alice", "secret1")
+	date := testDay(0)
+	body := fmt.Sprintf(`{"date":%q,"items":[{"node":"n","up":7}]}`, date)
+	for _, key := range []string{"batch", "batch", "", ""} {
+		req, err := http.NewRequest(http.MethodPost, e.ts.URL+"/api/v1/traffic/report", strings.NewReader(body))
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Authorization", "Bearer "+token)
+		req.Header.Set("Content-Type", "application/json")
+		if key != "" {
+			req.Header.Set("Idempotency-Key", key)
+		}
+		res, err := e.ts.Client().Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		res.Body.Close()
+		if res.StatusCode != http.StatusOK {
+			t.Fatal(res.Status)
+		}
+	}
+	if got := e.traffic.Snapshot(date, time.Now()).TotalUp; got != 21 {
+		t.Fatalf("got %d, want 21", got)
+	}
+}
+
 func TestTrafficPermission(t *testing.T) {
 	e := newTestEnv(t)
 	e.mustUser("alice", "secret1", "user")

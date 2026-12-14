@@ -118,9 +118,27 @@ func (s *NodeStore) saveLocked() error {
 	})
 }
 
-func (s *NodeStore) touchLocked() {
+// Snapshot before mutating either node contents or order. The caller holds mu.
+func (s *NodeStore) snapshotLocked() []*Node {
+	before := make([]*Node, len(s.nodes))
+	for i, n := range s.nodes {
+		cp := *n
+		before[i] = &cp
+	}
+	return before
+}
+
+func (s *NodeStore) commitLocked(before []*Node) error {
+	updated := s.updatedAt
 	s.version++
 	s.updatedAt = time.Now().UnixMilli()
+	if err := s.saveLocked(); err != nil {
+		s.version--
+		s.updatedAt = updated
+		s.nodes = before
+		return err
+	}
+	return nil
 }
 
 // ---- 读 ----
@@ -180,8 +198,8 @@ func (s *NodeStore) MissingIDs(ids []string) []string {
 func (s *NodeStore) BumpVersion() (int64, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.touchLocked()
-	return s.version, s.saveLocked()
+	err := s.commitLocked(s.nodes)
+	return s.version, err
 }
 
 // ListAll 是管理端视图：包含禁用项与时间戳。
@@ -278,6 +296,7 @@ func (s *NodeStore) AddLinks(rawLinks []string, group, remark string) ([]Node, [
 			maxOrder = n.Order
 		}
 	}
+	before := s.nodes
 	added := make([]Node, 0, len(batch))
 	for _, p := range batch {
 		maxOrder++
@@ -290,8 +309,7 @@ func (s *NodeStore) AddLinks(rawLinks []string, group, remark string) ([]Node, [
 		s.nodes = append(s.nodes, n)
 		added = append(added, *n)
 	}
-	s.touchLocked()
-	if err := s.saveLocked(); err != nil {
+	if err := s.commitLocked(before); err != nil {
 		return nil, rejects, err
 	}
 	return added, rejects, nil
@@ -313,6 +331,7 @@ func (s *NodeStore) Update(id string, p NodePatch) (*Node, error) {
 	if n == nil {
 		return nil, ErrNoNode
 	}
+	before := s.snapshotLocked()
 	if p.Link != nil {
 		link := strings.TrimSpace(*p.Link)
 		if link == "" {
@@ -348,8 +367,7 @@ func (s *NodeStore) Update(id string, p NodePatch) (*Node, error) {
 		n.Enabled = *p.Enabled
 	}
 	n.UpdatedAt = time.Now().UnixMilli()
-	s.touchLocked()
-	if err := s.saveLocked(); err != nil {
+	if err := s.commitLocked(before); err != nil {
 		return nil, err
 	}
 	cp := *n
@@ -359,6 +377,7 @@ func (s *NodeStore) Update(id string, p NodePatch) (*Node, error) {
 func (s *NodeStore) SetEnabled(ids []string, enabled bool) (int, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	before := s.snapshotLocked()
 	hit := 0
 	for _, id := range ids {
 		if n := s.findLocked(id); n != nil {
@@ -372,8 +391,10 @@ func (s *NodeStore) SetEnabled(ids []string, enabled bool) (int, error) {
 	if hit == 0 {
 		return 0, nil
 	}
-	s.touchLocked()
-	return hit, s.saveLocked()
+	if err := s.commitLocked(before); err != nil {
+		return 0, err
+	}
+	return hit, nil
 }
 
 func (s *NodeStore) Delete(ids []string) (int, error) {
@@ -383,7 +404,7 @@ func (s *NodeStore) Delete(ids []string) (int, error) {
 	for _, id := range ids {
 		want[id] = true
 	}
-	kept := s.nodes[:0]
+	kept := make([]*Node, 0, len(s.nodes))
 	removed := 0
 	for _, n := range s.nodes {
 		if want[n.ID] {
@@ -395,15 +416,19 @@ func (s *NodeStore) Delete(ids []string) (int, error) {
 	if removed == 0 {
 		return 0, nil
 	}
+	before := s.nodes
 	s.nodes = kept
-	s.touchLocked()
-	return removed, s.saveLocked()
+	if err := s.commitLocked(before); err != nil {
+		return 0, err
+	}
+	return removed, nil
 }
 
 // Reorder 按传入的 id 顺序重排，未列出的节点顺延到末尾。
 func (s *NodeStore) Reorder(ids []string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	before := s.snapshotLocked()
 	pos := make(map[string]int, len(ids))
 	for i, id := range ids {
 		pos[id] = i + 1
@@ -418,8 +443,7 @@ func (s *NodeStore) Reorder(ids []string) error {
 		n.Order = next
 	}
 	sortNodes(s.nodes)
-	s.touchLocked()
-	return s.saveLocked()
+	return s.commitLocked(before)
 }
 
 func (s *NodeStore) findLocked(id string) *Node {

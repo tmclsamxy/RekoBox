@@ -1,4 +1,6 @@
 #pragma once
+#include <QJsonObject>
+#include <QQueue>
 
 #include <QHash>
 #include <QJsonArray>
@@ -57,6 +59,7 @@ namespace NekoGui_sync {
 
         // 拼包并 POST；没有待发数据时直接返回
         void send();
+        void sendHead();
 
         void collectAndSend();
 
@@ -69,7 +72,9 @@ namespace NekoGui_sync {
         QHash<int, QPair<qint64, qint64>> baseline;
         // 连接去重：连接记录里的 ID 在一个内核进程内单调递增
         QSet<quint64> seenConns;
-        quint64 maxConnId = 0;
+        QString sessionToken;
+        QQueue<QJsonObject> batches;
+        bool sending = false;
 
         QTimer timer;
         std::atomic<bool> active{false}; // 采集线程读：要不要连接列表

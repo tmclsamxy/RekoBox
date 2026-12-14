@@ -122,13 +122,10 @@ namespace NekoGui_traffic {
 
             // do conn list update
             QJsonArray conn_list;
-            if (NekoGui::dataStore->connection_statistics) {
+            const bool sampled = NekoGui::dataStore->connection_statistics ||
+                (NekoGui_sync::TrafficReporter::wantsDestinations() && (++connTick % 5 == 0));
+            if (sampled) {
                 conn_list = get_connection_list();
-            } else if (NekoGui_sync::TrafficReporter::wantsDestinations() && (++connTick % 5 == 0)) {
-                // 只统计「连接」页关掉了，但流量上报还要访问目标汇总
-                conn_list = get_connection_list();
-            }
-            if (!conn_list.isEmpty()) {
                 // 交给上报模块去重汇总（它自己有锁，不会在这里卡住采集）
                 NekoGui_sync::TrafficReporter::noteConnections(conn_list);
             }

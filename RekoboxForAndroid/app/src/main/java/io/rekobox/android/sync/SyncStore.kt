@@ -158,8 +158,7 @@ object SyncStore {
         lastSyncAt = 0
         lastCount = 0
         lastError = ""
-        // 落地记录一并清掉：重新登录时按服务端现状重建
-        nodes.clear()
+        // Retain ownership until a valid full snapshot reconciles local profiles.
         saveNodes()
     }
 }

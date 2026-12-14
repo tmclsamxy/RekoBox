@@ -97,6 +97,7 @@ type trafficTotal struct {
 
 // trafficDay 是内存里的「一天」。
 type trafficDay struct {
+	reports   map[string]int
 	date      string
 	updatedAt int64
 	rows      map[string]*trafficRow     // key: user + "\x1f" + node
@@ -105,9 +106,10 @@ type trafficDay struct {
 
 func newTrafficDay(date string) *trafficDay {
 	return &trafficDay{
-		date:  date,
-		rows:  map[string]*trafficRow{},
-		hosts: map[string]*trafficHostRow{},
+		reports: map[string]int{},
+		date:    date,
+		rows:    map[string]*trafficRow{},
+		hosts:   map[string]*trafficHostRow{},
 	}
 }
 
@@ -117,6 +119,7 @@ func trafficRowKey(user, node string) string { return user + "\x1f" + node }
 // file 把内存里的一天转成落盘结构。
 func (d *trafficDay) file() *trafficDayFile {
 	out := &trafficDayFile{
+		Reports:   d.reports,
 		Date:      d.date,
 		UpdatedAt: d.updatedAt,
 		Rows:      make([]*trafficRow, 0, len(d.rows)),
@@ -145,6 +148,7 @@ func (d *trafficDay) file() *trafficDayFile {
 
 // trafficDayFile 是一天的落盘结构。
 type trafficDayFile struct {
+	Reports   map[string]int    `json:"reports,omitempty"`
 	Date      string            `json:"date"`
 	UpdatedAt int64             `json:"updated_at"`
 	Rows      []*trafficRow     `json:"rows"`
@@ -231,6 +235,9 @@ func (s *TrafficStore) loadDays() error {
 			continue
 		}
 		day := newTrafficDay(date)
+		if f.Reports != nil {
+			day.reports = f.Reports
+		}
 		day.updatedAt = f.UpdatedAt
 		for _, r := range f.Rows {
 			if r == nil || r.User == "" || r.Node == "" {
@@ -297,6 +304,10 @@ func (s *TrafficStore) dateAllowed(date string, now time.Time) bool {
 
 // Report 把一次增量累加进当天明细与永久累计。accepted 是实际采纳的节点条数。
 func (s *TrafficStore) Report(user, date string, items []TrafficItem, hosts []HostItem) (int, error) {
+	return s.reportBatch(user, date, items, hosts, "")
+}
+
+func (s *TrafficStore) reportBatch(user, date string, items []TrafficItem, hosts []HostItem, id string) (int, error) {
 	user = strings.TrimSpace(user)
 	if user == "" {
 		return 0, errors.New("缺少账号")
@@ -317,27 +328,10 @@ func (s *TrafficStore) Report(user, date string, items []TrafficItem, hosts []Ho
 		day = newTrafficDay(date)
 		s.days[date] = day
 	}
-	// 内存里没有但盘上有（例如另一进程刚写过）：先读回来再累加，避免覆盖
-	if len(day.rows) == 0 {
-		var f trafficDayFile
-		if err := readJSON(s.dayPath(date), &f); err == nil {
-			for _, r := range f.Rows {
-				if r == nil || r.User == "" || r.Node == "" {
-					continue
-				}
-				cp := *r
-				day.rows[trafficRowKey(cp.User, cp.Node)] = &cp
-			}
-			for _, h := range f.Hosts {
-				if h == nil || h.User == "" {
-					continue
-				}
-				cp := &trafficHostRow{User: h.User, Hosts: make(map[string]int64, len(h.Hosts))}
-				for k, v := range h.Hosts {
-					cp.Hosts[k] = v
-				}
-				day.hosts[h.User] = cp
-			}
+	key := trafficRowKey(user, id)
+	if id != "" {
+		if accepted, ok := day.reports[key]; ok {
+			return accepted, nil
 		}
 	}
 
@@ -392,6 +386,10 @@ func (s *TrafficStore) Report(user, date string, items []TrafficItem, hosts []Ho
 	}
 	if accepted > 0 {
 		day.updatedAt = ms
+		s.dirtyDays[date] = true
+	}
+	if id != "" && (accepted > 0 || len(hosts) > 0) {
+		day.reports[key] = accepted
 		s.dirtyDays[date] = true
 	}
 	return accepted, nil

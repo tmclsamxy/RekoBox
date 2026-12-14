@@ -299,8 +299,10 @@ func (s *Store) SetDisabled(name string, disabled bool) error {
 	if !ok {
 		return ErrNoUser
 	}
+	old := u.Disabled
 	u.Disabled = disabled
 	if err := s.saveUsersLocked(); err != nil {
+		u.Disabled = old
 		return err
 	}
 	if disabled {
@@ -349,16 +351,18 @@ func (s *Store) DeleteUser(name string) error {
 	if _, ok := s.users[name]; !ok {
 		return ErrNoUser
 	}
+	old := s.users[name]
 	delete(s.users, name)
+	if err := s.saveUsersLocked(); err != nil {
+		s.users[name] = old
+		return err
+	}
 	for id, sess := range s.tokens {
 		if sess.User == name {
 			delete(s.tokens, id)
 		}
 	}
 	delete(s.vaults, name)
-	if err := s.saveUsersLocked(); err != nil {
-		return err
-	}
 	if err := s.saveTokensLocked(); err != nil {
 		return err
 	}

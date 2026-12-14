@@ -27,7 +27,7 @@ concurrency:
 jobs:
   build:
     name: Build .app (arm64)
-    runs-on: macos-14          # Apple Silicon runner
+    runs-on: macos-15          # Apple Silicon runner
     defaults:
       run:
         working-directory: RekoboxForWindows
@@ -35,7 +35,7 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v5
         with:
-          submodules: recursive
+          submodules: false
 
       # protobuf 21.4 的 cmake_minimum_required 是 3.5，CMake 4 已经不支持；
       # runner 自带的 cmake 若是 4.x 就换成 3.31.6（HANDOFF §3 Step 0 有说明）
@@ -61,7 +61,7 @@ jobs:
       - name: Install Go
         uses: actions/setup-go@v6
         with:
-          go-version: '1.24'
+          go-version: '1.25'
           cache-dependency-path: RekoboxForWindows/go/cmd/rekobox_core/go.sum
 
       - name: Qt cache
@@ -74,8 +74,9 @@ jobs:
       - name: Install Qt 6.7.2
         if: steps.qt-cache.outputs.cache-hit != 'true'
         run: |
-          python3 -m pip install --user aqtinstall
-          python3 -m aqt install-qt mac desktop 6.7.2 clang_64 -O ~/Qt \
+          python3 -m venv "$RUNNER_TEMP/aqt"
+          "$RUNNER_TEMP/aqt/bin/python" -m pip install aqtinstall
+          "$RUNNER_TEMP/aqt/bin/python" -m aqt install-qt mac desktop 6.7.2 clang_64 -O ~/Qt \
             --archives qtbase qtsvg qttools qttranslations
 
       # 三个 C++ 依赖（zxing / yaml-cpp / protobuf）编一次约十几分钟，缓存掉

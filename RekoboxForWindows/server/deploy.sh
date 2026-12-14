@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # ==============================================================================
-# RekoBox 服务端（rekosync）部署工具  v2.2.0
+# RekoBox 服务端（rekosync）部署工具  v2.2.1
 #
 #   一键执行（服务器上，任意目录）：
 #     curl -fsSL https://raw.githubusercontent.com/tmclsamxy/RekoBox/main/RekoboxForWindows/server/deploy.sh | sudo bash
@@ -23,7 +23,7 @@
 # ==============================================================================
 set -Eeuo pipefail
 
-TOOL_VERSION="2.2.0"
+TOOL_VERSION="2.2.1"
 SELF_URL="${SELF_URL:-https://raw.githubusercontent.com/tmclsamxy/RekoBox/main/RekoboxForWindows/server/deploy.sh}"
 REPO_SLUG="${REPO_SLUG:-tmclsamxy/RekoBox}"   # 预编译二进制所在仓库（owner/repo）
 SELF="${BASH_SOURCE[0]:-}"
@@ -75,7 +75,7 @@ FORCE=0
 GEN_PASS=0
 BUILT_TMP=0
 USE_RELEASE=0        # --release：装/更新用 GitHub 上发布的预编译二进制，不编译
-RELEASE_TAG=""       # 可指定 server-v2.2.0 / v2.2.0 / 2.2.0，空=最新
+RELEASE_TAG=""       # 可指定 server-v2.2.1 / v2.2.1 / 2.2.1，空=最新
 NO_PULL=0            # --no-pull：本地源码目录不做 git fetch
 BRANCH_SET=0
 REPO_SET=0
@@ -106,7 +106,7 @@ usage() {
 
 程序来源（三选一，默认源码编译）
       --release [TAG]      用 GitHub Release 里的预编译二进制（不需要 Go）
-                           TAG 可写 server-v2.2.0 / v2.2.0 / 2.2.0，省略=最新
+                           TAG 可写 server-v2.2.1 / v2.2.1 / 2.2.1，省略=最新
       --binary PATH         直接安装现成的 Linux 二进制（跳过依赖、源码与编译）
       --src DIR             直接用本地源码目录（安装时记进 install.conf，更新复用）
 
@@ -267,9 +267,11 @@ load_conf() {
   if [ "$SRC_SET" = 0 ] && [ -n "${CONF_SRC_DIR:-}" ] && [ -f "${CONF_SRC_DIR}/main.go" ]; then
     SRC_DIR="$CONF_SRC_DIR"
   fi
-  if [ -n "${CONF_LISTEN:-}" ]; then
+  if [ "$LISTEN_SET" = 0 ] && [ -n "${CONF_LISTEN:-}" ]; then
     LISTEN="$CONF_LISTEN"
     LISTEN_SET=1
+  fi
+  if [ "$LISTEN_SET" = 1 ]; then
     SERVICE_PORT="${LISTEN##*:}"
   fi
 }
@@ -294,6 +296,7 @@ detect_port_from_unit() {
   local a
   a="$(sed -n 's/^ExecStart=.*-addr[ =]\([^ ]*\).*/\1/p' "$UNIT_PATH" | head -1)"
   [ -n "$a" ] || return 0
+  LISTEN="$a"
   SERVICE_PORT="${a##*:}"
 }
 
@@ -506,36 +509,34 @@ latest_server_tag() {
   [ -n "$json" ] || return 1
   # 只认 server-v* 的 tag（其它 tag 是 Windows/macOS/Android 的 release）
   tag="$(printf '%s' "$json" \
-    | grep -oE '"tag_name"[[:space:]]*:[[:space:]]*"server-v[0-9][^"]*"' \
-    | sed -E 's/.*"(server-v[0-9][^"]*)".*/\1/' | head -1)"
+    | grep -oE '"tag_name"[[:space:]]*:[[:space:]]*"server-v[0-9]+\.[0-9]+\.[0-9]+"' \
+    | cut -d '"' -f4 | sort -V | tail -n 1)" || return 1
   [ -n "$tag" ] || return 1
   printf '%s' "$tag"
 }
 
-# 归一化 --release 的写法：2.2.0 / v2.2.0 / server-v2.2.0 都认
+# 归一化 --release 的写法：2.2.1 / v2.2.1 / server-v2.2.1 都认
 normalize_release_tag() {
-  case "${1:-}" in
-    "") printf '' ;;
-    server-v*) printf '%s' "$1" ;;
-    v*) printf 'server-%s' "$1" ;;
-    [0-9]*) printf 'server-v%s' "$1" ;;
-    *) printf 'BAD' ;;
-  esac
+  [ -n "${1:-}" ] || return 0
+  if [[ $1 =~ ^(server-v|v)?([0-9]+\.[0-9]+\.[0-9]+)$ ]]; then
+    printf 'server-v%s' "${BASH_REMATCH[2]}"
+  else
+    printf 'BAD'
+  fi
 }
 
 verify_sha256() { # verify_sha256 <文件> <SHA256SUMS> <资产名>
   local f="$1" sums="$2" name="$3" want got
-  [ -s "$sums" ] || return 0
+  [ -s "$sums" ] || die "SHA256SUMS 为空，已停止安装"
   # 兼容 "hash  file" 与 "hash *file" 两种写法
-  want="$(awk -v n="$name" '$2==n || $2=="*"n {print $1; exit}' "$sums")"
-  [ -n "$want" ] || return 0
+  want="$(awk -v n="$name" '{sub(/\r$/, "")} $2==n || $2=="*"n {print tolower($1)}' "$sums")"
+  [[ $want =~ ^[0-9a-f]{64}$ ]] || die "SHA256SUMS 缺少唯一有效的 $name 校验值"
   if command -v sha256sum >/dev/null 2>&1; then
     got="$(sha256sum "$f" | awk '{print $1}')"
   elif command -v shasum >/dev/null 2>&1; then
     got="$(shasum -a 256 "$f" | awk '{print $1}')"
   else
-    warn "系统没有 sha256sum/shasum，跳过校验"
-    return 0
+    die "系统没有 sha256sum/shasum，已停止安装"
   fi
   if [ "$got" != "$want" ]; then
     die "校验和不匹配：$name（期望 ${want}，实际 ${got}）"
@@ -549,18 +550,20 @@ download_release_binary() {
   local tag ver asset base url tmp sums
   tag="$(normalize_release_tag "$RELEASE_TAG")"
   if [ "$tag" = "BAD" ]; then
-    die "无法识别的 --release 版本：$RELEASE_TAG（写 server-v2.2.0 / v2.2.0 / 2.2.0）"
+    die "无法识别的 --release 版本：$RELEASE_TAG（写 server-v${TOOL_VERSION} / v${TOOL_VERSION} / ${TOOL_VERSION}）"
   fi
   if [ -z "$tag" ]; then
     note "查询最新 server release…"
-    tag="$(latest_server_tag)" || die "查询 release 失败（网络受限？可写死：--release server-v2.2.0）"
+    tag="$(latest_server_tag)" || die "查询 release 失败（可指定：--release server-v${TOOL_VERSION}）"
   fi
   ver="${tag#server-v}"
   asset="rekosync-${ver}-linux-${GO_ARCH}"
   # 默认走 github；国内机器可设 RELEASE_URL_BASE 指向镜像（末尾不要带 /）
   base="${RELEASE_URL_BASE:-https://github.com/${REPO_SLUG}/releases/download}/${tag}"
   url="${base}/${asset}"
-  tmp="/tmp/rekosync.release.$$"
+  RELEASE_TMP="$(mktemp -d)"
+  trap 'rm -f -- "$RELEASE_TMP/binary" "$RELEASE_TMP/SHA256SUMS"; rmdir -- "$RELEASE_TMP"' EXIT
+  tmp="$RELEASE_TMP/binary"
   note "Release：${tag}    资产：${asset}"
   if ! curl -fL --connect-timeout 10 --retry 2 -o "$tmp" "$url" 2>/dev/null; then
     rm -f "$tmp"
@@ -572,11 +575,11 @@ download_release_binary() {
   fi
   [ -s "$tmp" ] || die "下载产物为空：$url"
   note "大小：$(du -h "$tmp" | cut -f1)"
-  sums="/tmp/rekosync.sums.$$"
+  sums="$RELEASE_TMP/SHA256SUMS"
   if curl -fsSL --connect-timeout 10 --retry 2 -o "$sums" "${base}/SHA256SUMS" 2>/dev/null; then
     verify_sha256 "$tmp" "$sums" "$asset"
   else
-    warn "该 release 没有 SHA256SUMS，跳过校验"
+    die "无法下载 ${tag} 的 SHA256SUMS，已停止安装"
   fi
   rm -f "$sums"
   BINARY="$tmp"
@@ -637,7 +640,7 @@ install_binary() {
   mkdir -p "$INSTALL_DIR/data"
   # 覆盖前留一份，启动失败可回滚
   if [ -f "$INSTALL_DIR/rekosync" ]; then
-    cp -f "$INSTALL_DIR/rekosync" "$INSTALL_DIR/rekosync.prev" 2>/dev/null || true
+    cp -f "$INSTALL_DIR/rekosync" "$INSTALL_DIR/rekosync.prev" || die "无法备份当前程序，已停止更新"
   fi
   install -m 0755 "$BIN_TMP" "$INSTALL_DIR/rekosync"
   # 只清理自己编译出来的临时产物，--binary 传进来的是用户文件，不能删
@@ -896,7 +899,7 @@ do_update() {
   fi
   if [ "$LISTEN_SET" = 0 ]; then
     detect_port_from_unit
-    LISTEN=":${SERVICE_PORT}"
+    LISTEN="${LISTEN:-:${SERVICE_PORT}}"
   fi
 
   local old_ver
@@ -936,9 +939,7 @@ do_update() {
   chmod 700 "$INSTALL_DIR/data"
 
   systemctl daemon-reload
-  systemctl restart rekosync
-  sleep 1
-  if ! systemctl is-active --quiet rekosync; then
+  if ! systemctl restart rekosync || ! (sleep 1 && systemctl is-active --quiet rekosync); then
     warn "新版本启动失败，尝试回滚"
     if [ -f "$INSTALL_DIR/rekosync.prev" ]; then
       mv -f "$INSTALL_DIR/rekosync.prev" "$INSTALL_DIR/rekosync"
@@ -1091,7 +1092,7 @@ show_menu() {
   fi
   echo
   echo "  1) 安装"
-  echo "  2) 更新到最新版本"
+  echo "  2) 更新到最新服务端发布版（无需 Go）"
   echo "  3) 清理卸载（完全删除，可重新安装）"
   echo "  0) 退出"
   echo
@@ -1104,7 +1105,10 @@ main_menu() {
   IFS= read -r choice < "$TTY" || true
   case "${choice:-}" in
     1) ACTION=install ;;
-    2) ACTION=update ;;
+    2) ACTION=update
+       if [ "$SRC_SET" = 0 ] && [ "$BRANCH_SET" = 0 ] && [ "$REPO_SET" = 0 ] && [ "$NO_PULL" = 0 ]; then
+         USE_RELEASE=1
+       fi ;;
     3) ACTION=uninstall ;;
     0|q|Q|"") say "已退出"; exit 0 ;;
     *) die "无效选择：$choice" ;;

@@ -33,24 +33,24 @@
 
 ## 预编译二进制（Release 附件）
 
-不想在服务器上装 Go 的话，直接从 [server-v2.1.0](https://github.com/tmclsamxy/RekoBox/releases/tag/server-v2.1.0)
+不想在服务器上装 Go 的话，直接从 [server-v2.2.1](https://github.com/tmclsamxy/RekoBox/releases/tag/server-v2.2.1)
 下载对应平台的单文件二进制（`CGO_ENABLED=0`、`-trimpath -ldflags "-s -w"`，约 6–7 MB）：
 
 ```
-rekosync_2.1.0_linux_amd64
-rekosync_2.1.0_linux_arm64
-rekosync_2.1.0_linux_arm        # 树莓派等 armv7
-rekosync_2.1.0_windows_amd64.exe
-rekosync_2.1.0_darwin_amd64
-rekosync_2.1.0_darwin_arm64
+rekosync-2.2.1-linux-amd64
+rekosync-2.2.1-linux-arm64
+rekosync-2.2.1-linux-arm        # 树莓派等 armv7
+rekosync-2.2.1-windows-amd64.exe
+rekosync-2.2.1-darwin-amd64
+rekosync-2.2.1-darwin-arm64
 SHA256SUMS                      # sha256sum -c SHA256SUMS 校验
 ```
 
 ```bash
 # 校验后直接装（仍然会建 systemd 单元、系统用户、防火墙规则，只是跳过编译）
 sha256sum -c SHA256SUMS --ignore-missing
-chmod +x rekosync_2.1.0_linux_amd64
-sudo bash deploy.sh --binary ./rekosync_2.1.0_linux_amd64
+chmod +x rekosync-2.2.1-linux-amd64
+sudo bash deploy.sh --binary ./rekosync-2.2.1-linux-amd64
 ```
 
 ## 一键部署（推荐）
@@ -70,13 +70,13 @@ sudo bash <(curl -fsSL https://raw.githubusercontent.com/tmclsamxy/RekoBox/main/
 脚本启动后是**交互菜单**：
 
 ```
-  RekoBox 服务端部署工具  v2.1.0
+  RekoBox 服务端部署工具  v2.2.1
   ──────────────────────────────────────
     系统：Ubuntu 24.04 (x86_64)
     状态：未安装
 
   1) 安装
-  2) 更新到最新版本
+  2) 更新到最新服务端发布版（无需 Go）
   3) 清理卸载（完全删除，可重新安装）
   0) 退出
 ```
@@ -105,6 +105,12 @@ sudo bash <(curl -fsSL https://raw.githubusercontent.com/tmclsamxy/RekoBox/main/
 | 收尾 | 放行防火墙、`/api/v1/health` 自检、打印控制台与客户端地址 |
 
 **更新 / 卸载**：再跑一次同一条命令（或 `bash deploy.sh`），菜单里选 2 / 3。
+菜单选 2 默认使用发布版。也可直接执行以下命令；下载或校验失败会在替换程序前停止：
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/tmclsamxy/RekoBox/main/RekoboxForWindows/server/deploy.sh | sudo bash -s -- --update --release
+```
+
 更新有两条路：
 
 | 方式 | 命令 | 说明 |
@@ -123,7 +129,7 @@ bash deploy.sh -y                                  # 全默认，不交互安装
 bash deploy.sh --install --port 9000 --account root # 指定端口与管理员账号
 bash deploy.sh --update                            # 更新：刷新源码 + 重编（需要 Go）
 bash deploy.sh --update --release                  # 更新：直接装 GitHub 上发布的二进制（不需要 Go）
-bash deploy.sh --update --release server-v2.2.0    # 指定版本（也认 v2.2.0 / 2.2.0）
+bash deploy.sh --update --release server-v2.2.1    # 指定版本（也认 v2.2.1 / 2.2.1）
 bash deploy.sh --uninstall -y                      # 完全卸载（不确认）
 bash deploy.sh --uninstall --keep-data             # 先把数据打包到 /var/backups 再卸载
 bash deploy.sh --uninstall                         # 交互确认，需输入 uninstall

@@ -32,7 +32,7 @@ Rekobox/
 | Android | v1.0.8 | 4 个 split APK + `SHA256SUMS` | [releases/tag/v1.0.8](https://github.com/tmclsamxy/RekoBox/releases/tag/v1.0.8) |
 | macOS | mac-v1.0.17 | `Rekobox-1.0.17-mac-arm64.dmg` + `.zip`（Apple Silicon） | [releases/tag/mac-v1.0.17](https://github.com/tmclsamxy/RekoBox/releases/tag/mac-v1.0.17) |
 | Windows | win-v1.0.20 | `Rekobox-1.0.20-windows-x64-qt.zip`（含内核 / 运行库 / OpenSSL / 分流数据，解压即用） | [releases/tag/win-v1.0.20](https://github.com/tmclsamxy/RekoBox/releases/tag/win-v1.0.20) |
-| 服务端 | server-v2.2.0 | `rekosync` 单文件二进制（linux amd64/arm64/arm、windows amd64、darwin amd64/arm64）+ `SHA256SUMS` | [releases/tag/server-v2.2.0](https://github.com/tmclsamxy/RekoBox/releases/tag/server-v2.2.0) |
+| 服务端 | server-v2.2.1 | `rekosync` 单文件二进制（linux amd64/arm64/arm、windows amd64、darwin amd64/arm64）+ `SHA256SUMS` | [releases/tag/server-v2.2.1](https://github.com/tmclsamxy/RekoBox/releases/tag/server-v2.2.1) |
 
 ## 架构差异（为什么不是一套代码编译两次）
 
@@ -103,20 +103,25 @@ sudo bash <(curl -fsSL https://raw.githubusercontent.com/tmclsamxy/RekoBox/main/
 脚本是交互菜单：
 
 ```
-  RekoBox 服务端部署工具  v2.1.0
+  RekoBox 服务端部署工具  v2.2.1
   ──────────────────────────────────────
     系统：Ubuntu 24.04 (x86_64)
     状态：未安装
 
   1) 安装
-  2) 更新到最新版本
+  2) 更新到最新服务端发布版（无需 Go）
   3) 清理卸载（完全删除，可重新安装）
   0) 退出
 ```
 
 - **安装**：逐项询问服务端口、是否只监听 `127.0.0.1`、安装目录、管理员账号与口令（留空自动生成）、
   是否放行防火墙；然后自动装依赖 / Go / 拉源码 / 编译 / 装 systemd / 建管理员 / 自检
-- **更新**：拉最新源码重编译，`data/` 不动；启动失败自动回滚
+- **更新**：菜单选 2，下载服务端发布包并核对 SHA-256，保留 `data/`。也可直接执行：
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/tmclsamxy/RekoBox/main/RekoboxForWindows/server/deploy.sh | sudo bash -s -- --update --release
+```
+
 - **卸载**：服务 + 程序 + 数据 + 源码缓存 + 系统用户 + 防火墙规则全清，残留校验，可立即重装
 
 装完打开 `http://<服务器>:<端口>/admin` 用管理员账号登录即可录节点。

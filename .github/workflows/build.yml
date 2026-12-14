@@ -42,7 +42,7 @@ jobs:
           cache-dependency-path: RekoboxForAndroid/libcore/go.mod
       - name: Prepare Android SDK
         run: |
-          sdkmanager 'platforms;android-35' 'build-tools;35.0.0' 'ndk;25.0.8775105'
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" 'platforms;android-35' 'build-tools;35.0.0' 'ndk;25.0.8775105'
           echo "sdk.dir=$ANDROID_HOME" > local.properties
           echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/25.0.8775105" >> "$GITHUB_ENV"
       - uses: actions/cache@v5

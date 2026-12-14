@@ -201,7 +201,7 @@ rm -f "$APP/Contents/MacOS/updater"
 #   1. 占 30 MB（几乎和内核一样大），用户白下；
 #   2. 里面含完整符号表，等于把内部函数名与行号一起发出去。
 # 它由 CMake 的 post-build dsymutil 生成在 exe 旁边，这里移到 dist 归档，
-# 打完包再放回去（本地调试仍然可用）。
+# CI cannot restore symbols inside the signed bundle before verification.
 DSYM="$APP/Contents/MacOS/RekoBox.dSYM"
 DSYM_BACKUP=""
 if [ -d "$DSYM" ]; then
@@ -209,8 +209,12 @@ if [ -d "$DSYM" ]; then
     DSYM_ARCHIVE="$DIST/RekoBox-$NKR_VERSION-mac-arm64.dSYM"
     rm -rf "$DSYM_ARCHIVE"
     ditto "$DSYM" "$DSYM_ARCHIVE"
-    DSYM_BACKUP="$(mktemp -d "${TMPDIR:-/tmp}/rekobox-dsym.XXXXXX")"
-    mv "$DSYM" "$DSYM_BACKUP/RekoBox.dSYM"
+    if [ "${GITHUB_ACTIONS:-}" = true ]; then
+        mv "$DSYM" "$RUNNER_TEMP/RekoBox.dSYM"
+    else
+        DSYM_BACKUP="$(mktemp -d "${TMPDIR:-/tmp}/rekobox-dsym.XXXXXX")"
+        mv "$DSYM" "$DSYM_BACKUP/RekoBox.dSYM"
+    fi
     echo "dSYM 已移出 bundle（归档到 ${DSYM_ARCHIVE}）"
 fi
 # 无论后面成功与否，退出时都把 dSYM 放回去，避免污染本地构建目录
